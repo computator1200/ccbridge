@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ccbridge"
+version = "0.1.0"
+description = "Long-lived, steerable Claude Code sessions over MCP and a small HTTP API."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "computator1200" }]
+keywords = ["claude", "mcp", "agents", "ollama"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "mcp>=1.20,<2",
+  "uvicorn",
+  "starlette",
+  "anyio",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+ccbridge = "ccbridge.server:main"
+ccb = "ccbridge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ccbridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [".venv", "build", "dist", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]

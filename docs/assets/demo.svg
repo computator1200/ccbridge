@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="512" viewBox="0 0 960 512" role="img" aria-labelledby="t d" xml:space="preserve">
+  <title id="t">ccbridge session: a real excerpt with a mid-turn steer</title>
+  <desc id="d">Dark terminal window showing a trimmed excerpt of a real ccbridge session. Backend ollama, model deepseek-v4.1-flash. A (steer) message arrives while a Bash tool call is running; the session adapts and the turn ends after 10 steps.</desc>
+  <rect x="0.5" y="0.5" width="959" height="511" rx="12" fill="#0b1120" stroke="#1f2937"/>
+  <path d="M 1 13 Q 1 1 13 1 L 947 1 Q 959 1 959 13 L 959 41 L 1 41 Z" fill="#111827"/>
+  <line x1="1" y1="41" x2="959" y2="41" stroke="#1f2937"/>
+  <circle cx="24" cy="21" r="5.5" fill="#ef4444"/>
+  <circle cx="44" cy="21" r="5.5" fill="#f59e0b"/>
+  <circle cx="64" cy="21" r="5.5" fill="#22c55e"/>
+  <text x="86" y="25" font-size="12.5" fill="#94a3b8">ccbridge session 030df929 — ollama:deepseek-v4.1-flash</text>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">
+  <text x="26" y="70" fill="#7dd3fc" font-weight="600">session 030df929 [ollama:deepseek-v4.1-flash] state=idle turns=1 next_since=28</text>
+  <text x="26" y="91" fill="#fcd34d">[1] 👤 Create primes.py with a function primes(n) returning the primes below n, then run it using separate Bash calls…</text>
+  <text x="26" y="112" fill="#64748b">[2] · system: process started</text>
+  <text x="26" y="133" fill="#64748b">[3] · system: init model=deepseek-v4.1-flash claude_session=6ed237d5-d3b3-424f-b17e-40f8494ddbdc</text>
+  <text x="26" y="154" fill="#e2e8f0">[4] 💬 I'll create the file, then run the two commands in separate calls.</text>
+  <text x="26" y="175" fill="#93c5fd">[5] 🔧 Bash: Create primes.py with sieve-based primes function</text>
+  <text x="26" y="196" fill="#93c5fd">[6] 🔧 Bash: Run primes.py to print primes below 50</text>
+  <text x="26" y="217" fill="#94a3b8">[7]   → --- file written ---</text>
+  <text x="26" y="238" fill="#fca5a5">[8]   → ERR Exit code 127</text>
+  <text x="26" y="259" fill="#94a3b8">/usr/bin/bash: line 1: python: command not found</text>
+  <text x="26" y="280" fill="#e2e8f0">[9] 💬 `python` isn't on PATH here. Let me check what's available.</text>
+  <text x="26" y="301" fill="#93c5fd">[10] 🔧 Bash: Locate an available Python interpreter</text>
+  <rect x="14" y="308" width="932" height="20" rx="4" fill="#3b1a2e"/>
+  <text x="26" y="322" fill="#f9a8d4" font-weight="600">[15] 👤 (steer) STEER: also add a docstring to primes() and re-run the first command once more</text>
+  <text x="26" y="343" fill="#94a3b8">[16]   → --- version ---</text>
+  <text x="26" y="364" fill="#94a3b8">Python 3.12.13</text>
+  <text x="26" y="385" fill="#e2e8f0">[17] 💬 Note: `python` isn't on PATH, so I'm invoking `~/.local/bin/python3.12` directly.</text>
+  <text x="26" y="406" fill="#93c5fd">[20] 🔧 Bash: Re-run primes.py to print primes below 50</text>
+  <text x="26" y="427" fill="#94a3b8">[21]   → [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]</text>
+  <text x="26" y="448" fill="#93c5fd">[23] 🔧 Bash: Count primes below 10000 via module import</text>
+  <text x="26" y="469" fill="#94a3b8">[24]   → 1229</text>
+  <text x="26" y="490" fill="#4ade80" font-weight="600">[28] ✔ turn done (10 steps, 12.5s)</text>
+  </g>
+</svg>
