@@ -1,0 +1,68 @@
+# Session state machine. The steer transition is the accent.
+# Colors follow GitHub's UI; render.py swaps the palette for the dark variant.
+vars: {
+  d2-config: {
+    theme-overrides: {
+      B1: "#d0d7de"
+      B2: "#d0d7de"
+      B6: "#f6f8fa"
+      N1: "#1f2328"
+      N2: "#57606a"
+      N7: "#ffffff"
+    }
+    dark-theme-overrides: {
+      B1: "#30363d"
+      B2: "#30363d"
+      B6: "#161b22"
+      N1: "#e6edf3"
+      N2: "#8b949e"
+      N7: "#0d1117"
+    }
+  }
+}
+
+classes: {
+  node: {
+    style: {
+      border-radius: 6
+      stroke-width: 1
+    }
+  }
+  conn: {
+    style: {
+      stroke: "#57606a"
+      font-color: "#57606a"
+      stroke-width: 1.5
+    }
+  }
+}
+
+direction: right
+
+start: "" {
+  shape: circle
+  width: 20
+  height: 20
+  style.fill: "#1f2328"
+  style.stroke: "#1f2328"
+}
+starting { class: node }
+working { class: node }
+idle { class: node }
+stopped { class: node }
+failed { class: node }
+
+start -> starting: spawn { class: conn }
+starting -> working: message sent { class: conn }
+starting -> failed: spawn error { class: conn }
+working -> idle: result, no pending { class: conn }
+working -> working: steer {
+  style.stroke: "#b45309"
+  style.font-color: "#b45309"
+  style.stroke-width: 2
+}
+working -> failed: process exits { class: conn }
+idle -> working: message sent { class: conn }
+idle -> stopped: idle ttl / stop { class: conn }
+stopped -> starting: send resumes { class: conn }
+failed -> starting: send resumes { class: conn }

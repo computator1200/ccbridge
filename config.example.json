@@ -1,0 +1,30 @@
+{
+ "_comment": {
+  "claude_exe": "Path to the Claude Code executable. Leave empty to auto-detect (PATH, then ~/.local/bin/claude(.exe), then 'claude').",
+  "default_cwd": "Default working directory for new sessions. Built-in default: <home>/ccbridge-work.",
+  "idle_ttl_s": "Close an idle session process after this many seconds (it resumes transparently on the next message).",
+  "max_events_kept": "Number of recent events kept in memory per session.",
+  "max_concurrent": "Maximum simultaneously working sessions per backend name. '*' is the default for any provider.",
+  "cli_default_backend": "Default -b for the ccb CLI: 'claude' or a provider name. CCB_BACKEND overrides it.",
+  "providers": "Backend name -> provider entry. A session's backend is 'claude' (local login) or one of these names.",
+  "providers.<name>.base_url": "Anthropic-compatible endpoint, exported to the session as ANTHROPIC_BASE_URL.",
+  "providers.<name>.api_key_env": "Name of the env/.env variable holding the key, exported as ANTHROPIC_AUTH_TOKEN.",
+  "providers.<name>.default_model": "Model used by new sessions when -m is not given.",
+  "providers.<name>.fallback_models": "Tried in order via --fallback-model when the default model is unavailable (the session's own model is skipped). A FALLBACK event is logged when one is used.",
+  "providers.<name>.models_path": "Path used for model listing; parsed as {\"data\":[{\"id\"}]} or {\"models\":[{\"name\"}]}.",
+  "providers.<name>.usage_url": "Optional HTML page reporting 'Session usage N% used' / 'Weekly usage N% used'. Empty disables the usage guard for this provider.",
+  "providers.<name>.usage_weekly_max_pct": "Block new or resumed sessions on this provider at or above this weekly usage percentage.",
+  "providers.<name>.usage_session_max_pct": "Block new or resumed sessions on this provider at or above this 5-hour session usage percentage.",
+  "providers.<name>.bare": "Provider sessions default to --bare (no hooks/plugins/user MCPs/CLAUDE.md); set false to load them."
+ },
+ "claude_exe": "",
+ "default_cwd": "/home/you/ccbridge-work",
+ "idle_ttl_s": 1200,
+ "max_events_kept": 4000,
+ "max_concurrent": {
+  "claude": 3,
+  "*": 3
+ },
+ "cli_default_backend": "claude",
+ "providers": {}
+}

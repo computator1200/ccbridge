@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="260" viewBox="0 0 1280 260" role="img" aria-label="ccbridge: steerable Claude Code sessions over MCP">
+  <rect width="1280" height="260" fill="#ffffff"/>
+  <rect x="1" y="1" width="1278" height="258" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="2"/>
+  <text x="640" y="136" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="72" font-weight="600" fill="#1f2328" letter-spacing="-1">ccbridge</text>
+  <text x="640" y="184" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="23" fill="#57606a">Steerable Claude Code sessions over MCP</text>
+</svg>

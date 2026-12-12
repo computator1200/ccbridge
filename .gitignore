@@ -1,0 +1,15 @@
+# secrets + local install state (never commit)
+.env
+*.env
+!.env.example
+config.json
+data/
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

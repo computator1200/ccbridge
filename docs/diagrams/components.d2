@@ -1,0 +1,66 @@
+# ccbridge components: transports, manager, sessions.
+# Colors follow GitHub's UI; render.py swaps the palette for the dark variant.
+vars: {
+  d2-config: {
+    theme-overrides: {
+      B1: "#d0d7de"
+      B2: "#d0d7de"
+      B6: "#f6f8fa"
+      N1: "#1f2328"
+      N2: "#57606a"
+      N7: "#ffffff"
+    }
+    dark-theme-overrides: {
+      B1: "#30363d"
+      B2: "#30363d"
+      B6: "#161b22"
+      N1: "#e6edf3"
+      N2: "#8b949e"
+      N7: "#0d1117"
+    }
+  }
+}
+
+classes: {
+  node: {
+    style: {
+      border-radius: 6
+      stroke-width: 1
+    }
+  }
+  conn: {
+    style: {
+      stroke: "#57606a"
+      font-color: "#57606a"
+      stroke-width: 1.5
+    }
+  }
+}
+
+direction: right
+
+mcp_client: MCP client { class: node }
+cli: ccb CLI { class: node }
+rest: REST client { class: node }
+
+app: Starlette app { class: node }
+rest_handlers: REST handlers { class: node }
+fastmcp: FastMCP { class: node }
+
+manager: Manager {
+  class: node
+  style.stroke: "#b45309"
+  style.stroke-width: 2
+}
+session_claude: Session (claude) { class: node }
+session_provider: Session (provider) { class: node }
+
+mcp_client -> app: MCP { class: conn }
+cli -> app: REST { class: conn }
+rest -> app: REST { class: conn }
+app -> fastmcp: /mcp/ { class: conn }
+app -> rest_handlers: /api/* { class: conn }
+fastmcp -> manager { class: conn }
+rest_handlers -> manager { class: conn }
+manager -> session_claude: spawns { class: conn }
+manager -> session_provider: spawns { class: conn }
