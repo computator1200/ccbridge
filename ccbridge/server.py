@@ -22,6 +22,10 @@ from starlette.routing import Mount, Route
 from .core import (
     ENV,
     Manager,
+    codex_cfg,
+    codex_guard,
+    codex_models,
+    codex_usage,
     default_provider,
     list_provider_models,
     probe_model,
@@ -31,6 +35,7 @@ from .core import (
     providers,
     reload_cfg,
     render,
+    save_codex,
     save_provider,
 )
 
@@ -46,12 +51,13 @@ def _clip(w: float) -> float:
 mcp = FastMCP(
     "ccbridge",
     instructions=(
-        "Drive Claude Code sessions on the host running ccbridge. Sessions are asynchronous and steerable: "
-        "cc_start returns after wait_seconds even if the task is still running; poll with cc_wait "
-        "(pass next_since to get only new events); cc_send while it is working steers it mid-task, "
-        "while idle it asks a follow-up in the same conversation. backend='claude' uses the local "
-        "Claude Code login (strongest; for real work on the host); any other backend names a provider "
-        "configured in config.json, which runs the same harness against that provider's endpoint."
+        "Drive coding-agent sessions (Claude Code or Codex) on the host running ccbridge. Sessions are "
+        "asynchronous and steerable: cc_start returns after wait_seconds even if the task is still running; "
+        "poll with cc_wait (pass next_since to get only new events); cc_send while it is working steers it "
+        "mid-task, while idle it asks a follow-up in the same conversation. backend='claude' uses the local "
+        "Claude Code login; backend='codex' uses the local Codex CLI login (GPT models); any other backend "
+        "names a provider configured in config.json, which runs the Claude Code harness against that "
+        "provider's endpoint."
     ),
     stateless_http=True,
     json_response=True,
@@ -63,9 +69,11 @@ mcp = FastMCP(
 @mcp.tool()
 async def cc_start(prompt: str, backend: str = "claude", cwd: str = "", model: str = "", title: str = "",
                    wait_seconds: float = 90, effort: str = "", force: bool = False) -> str:
-    """Start a Claude Code session with a task and wait up to wait_seconds (max 240) for it.
+    """Start an agent session with a task and wait up to wait_seconds (max 240) for it.
 
-    backend: 'claude' (local Claude Code login, default) or the name of a configured provider.
+    backend: 'claude' (local Claude Code login, default), 'codex' (local Codex CLI login, GPT models;
+    model='' uses the Codex default) or the name of a configured provider.
+    effort: reasoning effort, e.g. low|medium|high (Codex also accepts xhigh).
     cwd: working directory on the host (defaults to default_cwd in config.json).
     Returns a digest: session id, state (working|idle|failed), progress events, and the final reply
     once idle. If still working, call cc_wait(session, since=next_since). Write self-contained prompts:
@@ -129,13 +137,20 @@ async def cc_stop(session: str) -> str:
 
 @mcp.tool()
 async def cc_usage(provider: str = "") -> str:
-    """Usage as seen by the guard for every provider with a usage_url (or just the named one),
-    whether new sessions on it are allowed, and each provider's default model."""
+    """Usage as seen by the guard for Codex and every provider with a usage_url (or just the named
+    one, e.g. provider='codex'), whether new sessions on it are allowed, and the default models."""
     reload_cfg()
+    if provider in ("", "codex"):
+        ok, note = await anyio.to_thread.run_sync(codex_guard)
+        u = await anyio.to_thread.run_sync(lambda: codex_usage(force=True))
+        line = f"{'ALLOWED' if ok else 'BLOCKED'}: {note}\n  raw={u}\n  codex default model: " \
+               f"{codex_cfg().get('default_model') or '(Codex config default)'}"
+        if provider == "codex":
+            return line
     provs = {n: p for n, p in providers().items() if isinstance(p, dict)}
     names = [provider] if provider else [n for n, p in provs.items()
                                          if str(p.get("usage_url") or "").strip()]
-    lines = []
+    lines = [line]
     for name in names:
         try:
             ok, note = await anyio.to_thread.run_sync(lambda n=name: provider_guard(n))
@@ -143,7 +158,7 @@ async def cc_usage(provider: str = "") -> str:
         except ValueError as e:
             return f"error: {e}"
         lines.append(f"{'ALLOWED' if ok else 'BLOCKED'}: {note}\n  raw={u}")
-    if not lines:
+    if len(lines) == 1:
         lines.append("(no provider has a usage_url configured)")
     defaults = [f"{n}={p.get('default_model') or '-'} (fallbacks {p.get('fallback_models') or []})"
                 for n, p in provs.items()]
@@ -226,12 +241,20 @@ def _provider_arg(req: Request) -> str:
     return (req.query_params.get("provider") or "").strip() or default_provider()
 
 
+async def _codex_usage_json() -> dict:
+    ok, note = await anyio.to_thread.run_sync(codex_guard)
+    u = await anyio.to_thread.run_sync(lambda: codex_usage(force=True))
+    return {"allowed": ok, "note": note, **u}
+
+
 async def api_usage(req: Request):
     reload_cfg()
     name = (req.query_params.get("provider") or "").strip()
+    if name == "codex":
+        return JSONResponse(await _codex_usage_json())
     if not name:
         provs = providers()
-        out = {}
+        out = {"codex": await _codex_usage_json()}
         for n in [n for n, p in provs.items()
                   if isinstance(p, dict) and str(p.get("usage_url") or "").strip()]:
             ok, note = await anyio.to_thread.run_sync(lambda n=n: provider_guard(n))
@@ -252,6 +275,13 @@ async def api_models(req: Request):
         name = _provider_arg(req)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+    if name == "codex":
+        try:
+            avail = await anyio.to_thread.run_sync(codex_models)
+        except Exception as e:
+            avail = [f"(listing failed: {e})"]
+        return JSONResponse({"provider": "codex", "default": str(codex_cfg().get("default_model") or ""),
+                             "fallbacks": [], "available": avail})
     try:
         avail = await anyio.to_thread.run_sync(lambda: list_provider_models(name))
     except Exception as e:
@@ -266,6 +296,10 @@ async def api_probe(req: Request):
     b = await _json(req)
     try:
         name = (b.get("provider") or "").strip() or default_provider()
+        if name == "codex":
+            avail = await anyio.to_thread.run_sync(codex_models)
+            return JSONResponse({"provider": "codex", "model": b["model"], "ok": b["model"] in avail,
+                                 "note": "codex: checked against model/list"})
         out = await anyio.to_thread.run_sync(lambda: probe_model(name, b["model"]))
     except Exception as e:
         return _err(e)
@@ -279,6 +313,18 @@ async def api_model(req: Request):
         name = (b.get("provider") or "").strip() or default_provider()
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+    if name == "codex":
+        if "fallbacks" in b:
+            return JSONResponse({"error": "codex has no fallback list; Codex reroutes models itself"},
+                                status_code=400)
+        model = str(b.get("model") or "")
+        if model and b.get("probe", True):
+            avail = await anyio.to_thread.run_sync(codex_models)
+            if model not in avail:
+                return JSONResponse({"error": f"{model} is not in the Codex model list: {avail}"}, status_code=400)
+        cfg = await anyio.to_thread.run_sync(lambda: save_codex(default_model=model))
+        return JSONResponse({"provider": "codex", "default": str((cfg.get("codex") or {}).get("default_model") or ""),
+                             "fallbacks": []})
     try:
         provider_cfg(name)  # writing into an unknown provider is an error, not a new entry
     except ValueError as e:

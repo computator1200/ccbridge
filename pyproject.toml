@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ccbridge"
-version = "0.1.0"
-description = "Long-lived, steerable Claude Code sessions over MCP and a small HTTP API, with pluggable Anthropic-compatible providers."
+version = "0.2.0"
+description = "Long-lived, steerable Claude Code and Codex sessions over MCP and a small HTTP API, with pluggable Anthropic-compatible providers."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

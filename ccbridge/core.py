@@ -1,20 +1,24 @@
-"""ccbridge core: long-lived, steerable Claude Code sessions over the stream-json duplex.
+"""ccbridge core: long-lived, steerable coding-agent sessions.
 
-A Session wraps one `claude -p --input-format stream-json --output-format stream-json`
-process. Messages written to stdin while a turn is running are injected at the next
-tool boundary (steering); messages written while idle start a new turn (follow-up).
-Processes idle for longer than IDLE_TTL are closed and transparently re-spawned with
-`--resume <claude_session_id>` on the next send, so sessions outlive the process.
+A Session wraps one agent process. For Claude Code that is
+`claude -p --input-format stream-json --output-format stream-json`: messages written to stdin
+while a turn is running are injected at the next tool boundary (steering); messages written
+while idle start a new turn (follow-up). For Codex it is `codex app-server`, driven over
+JSON-RPC with turn/start, turn/steer and turn/interrupt. Processes idle for longer than
+IDLE_TTL are closed and transparently re-spawned on the next send (`--resume` for Claude Code,
+`thread/resume` for Codex), so sessions outlive the process.
 
 Backends:
   claude  - the local Claude Code login (normal settings, hooks, MCP servers)
-  <name>  - any entry under "providers" in config.json: the same harness pointed at an
+  codex   - the local Codex CLI login (ChatGPT plan or OpenAI API key; GPT models)
+  <name>  - any entry under "providers" in config.json: the Claude Code harness pointed at an
             Anthropic-compatible endpoint through ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN.
 """
 from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -26,6 +30,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from . import codex as cx
 
 
 def _home() -> Path:
@@ -65,10 +71,21 @@ DEFAULT_CFG: dict[str, Any] = {
     "idle_ttl_s": 1200,
     "max_events_kept": 4000,
     # simultaneous working sessions per backend name; "*" is the default for any provider
-    "max_concurrent": {"claude": 3, "*": 3},
+    "max_concurrent": {"claude": 3, "codex": 3, "*": 3},
     "cli_default_backend": "claude",  # default -b for the ccb CLI; CCB_BACKEND overrides
     "providers": {},  # backend name -> provider entry, see config.example.json
+    "codex": {
+        "exe": "",  # empty: auto-detect `codex` on PATH
+        "home": "",  # CODEX_HOME for sessions; empty: inherit $CODEX_HOME, else ~/.codex
+        "default_model": "",  # empty: whatever model the Codex config.toml selects
+        "sandbox": "danger-full-access",  # read-only | workspace-write | danger-full-access
+        "approval_policy": "never",  # unattended: nobody is there to approve
+        "usage_weekly_max_pct": 90.0,  # guard: refuse new sessions at or above these
+        "usage_session_max_pct": 95.0,
+    },
 }
+
+RESERVED_BACKENDS = ("claude", "codex")
 
 
 def load_cfg() -> dict[str, Any]:
@@ -117,9 +134,12 @@ def save_provider(name: str, **changes: Any) -> dict[str, Any]:
 
 
 def providers() -> dict[str, dict]:
-    """Configured providers, keyed by backend name (config.json 'providers')."""
+    """Configured providers, keyed by backend name (config.json 'providers'). Entries named
+    after a built-in backend are ignored."""
     p = CFG.get("providers")
-    return p if isinstance(p, dict) else {}
+    if not isinstance(p, dict):
+        return {}
+    return {k: v for k, v in p.items() if k not in RESERVED_BACKENDS}
 
 
 def provider_names() -> list[str]:
@@ -140,13 +160,13 @@ def provider_cfg(name: str) -> dict[str, Any]:
 
 
 def resolve_backend(name: str) -> str:
-    """Normalise a backend name: 'claude', or the name of a configured provider."""
+    """Normalise a backend name: 'claude', 'codex', or the name of a configured provider."""
     name = (name or "claude").strip() or "claude"
-    name = {"anthropic": "claude"}.get(name, name)
-    if name == "claude" or is_provider(name):
+    name = {"anthropic": "claude", "openai": "codex"}.get(name, name)
+    if name in RESERVED_BACKENDS or is_provider(name):
         return name
-    known = ", ".join(["claude", *provider_names()])
-    raise ValueError(f"unknown backend {name!r}; expected 'claude' or a configured provider ({known})")
+    known = ", ".join([*RESERVED_BACKENDS, *provider_names()])
+    raise ValueError(f"unknown backend {name!r}; expected 'claude', 'codex' or a configured provider ({known})")
 
 
 def default_backend() -> str:
@@ -188,6 +208,121 @@ def resolve_claude_exe() -> str:
         if candidate.exists():
             return str(candidate)
     return "claude"
+
+
+# ───────────────────────── codex ─────────────────────────
+
+
+def codex_cfg() -> dict[str, Any]:
+    """The 'codex' config block merged over its defaults."""
+    out = dict(DEFAULT_CFG["codex"])
+    c = CFG.get("codex")
+    if isinstance(c, dict):
+        out.update(c)
+    return out
+
+
+def resolve_codex_cmd() -> list[str]:
+    """Argv prefix for Codex: codex.command (a list, for wrappers and tests), codex.exe,
+    or `codex` from PATH."""
+    c = codex_cfg()
+    cmd = c.get("command")
+    if isinstance(cmd, list) and cmd:
+        return [str(x) for x in cmd]
+    exe = str(c.get("exe") or "").strip() or shutil.which("codex") or "codex"
+    return [exe]
+
+
+def codex_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Env for a Codex process. CODEX_HOME is set explicitly because a service account's
+    profile folder is not the user's, so Codex would not find its login otherwise."""
+    env = clean_env(base)
+    home = str(codex_cfg().get("home") or "").strip() or env.get("CODEX_HOME") or str(Path.home() / ".codex")
+    env["CODEX_HOME"] = home
+    return env
+
+
+def codex_call(calls: list[tuple[str, dict | None]], timeout: float = 45) -> list[dict]:
+    """Run app-server requests in a short-lived process (usage, model list)."""
+    cwd = CFG.get("default_cwd") or str(Path.home())
+    os.makedirs(cwd, exist_ok=True)
+    return cx.oneshot(resolve_codex_cmd() + ["app-server"], codex_env(), cwd, calls, timeout)
+
+
+def codex_usage(force: bool = False) -> dict[str, Any]:
+    """Codex plan usage from account/rateLimits/read: {session, weekly, plan, reached, ok}."""
+    now = time.time()
+    cached = _usage_cache.get("codex")
+    if not force and cached and cached.get("v", {}).get("ok") and now - cached["t"] < 120:
+        return cached["v"]
+    try:
+        v = cx.parse_rate_limits(codex_call([("account/rateLimits/read", None)])[0])
+    except Exception as e:
+        v = {"provider": "codex", "ok": False, "error": str(e)}
+    _usage_cache["codex"] = {"t": now, "v": v}
+    return v
+
+
+def note_codex_rate_limits(params: dict) -> None:
+    """Live sessions report rate limits as they go; keep the guard's cache warm with them."""
+    v = cx.parse_rate_limits(params)
+    if v.get("ok"):
+        _usage_cache["codex"] = {"t": time.time(), "v": v}
+
+
+def codex_guard() -> tuple[bool, str]:
+    """Refuse a new/resumed Codex session at or above the configured plan caps."""
+    reload_cfg()
+    c = codex_cfg()
+    u = codex_usage()
+    if not u.get("ok"):
+        return True, f"usage unknown for codex ({u.get('error', 'no rate limits reported')}); allowed"
+    w, s = u.get("weekly", 0.0), u.get("session", 0.0)
+    note = f"codex weekly {w}% / 5h {s}%" + (f" ({u['plan']} plan)" if u.get("plan") else "")
+    if u.get("reached"):
+        return False, f"BLOCKED: {note}: limit reached ({u['reached']}). Pass force=true to override."
+    wmax = float(c.get("usage_weekly_max_pct", 90.0))
+    smax = float(c.get("usage_session_max_pct", 95.0))
+    if w >= wmax:
+        return False, f"BLOCKED: {note} >= weekly cap {wmax}%. Use another backend or pass force=true."
+    if s >= smax:
+        return False, f"BLOCKED: {note} >= 5h cap {smax}%; wait for the window to reset or pass force=true."
+    return True, note
+
+
+def codex_models() -> list[str]:
+    """Model ids the Codex login can use (model/list, all pages)."""
+    out: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params: dict[str, Any] = {"limit": 100}
+        if cursor:
+            params["cursor"] = cursor
+        res = codex_call([("model/list", params)])[0]
+        out += [str(m["id"]) for m in res.get("data") or [] if isinstance(m, dict) and m.get("id")]
+        cursor = res.get("nextCursor")
+        if not cursor:
+            break
+    return sorted(set(out))
+
+
+def save_codex(**changes: Any) -> dict[str, Any]:
+    """Update the 'codex' block in config.json, e.g. default_model."""
+    cur = json.loads(CFG_PATH.read_text(encoding="utf-8")) if CFG_PATH.exists() else {}
+    block = cur.get("codex") if isinstance(cur.get("codex"), dict) else {}
+    block.update(changes)
+    cur["codex"] = block
+    CFG_PATH.write_text(json.dumps(cur, indent=1), encoding="utf-8")
+    return reload_cfg()
+
+
+def backend_guard(backend: str) -> tuple[bool, str]:
+    """The usage guard for a backend: none for claude."""
+    if backend == "codex":
+        return codex_guard()
+    if is_provider(backend):
+        return provider_guard(backend)
+    return True, ""
 
 
 # ───────────────────────── provider env ─────────────────────────
@@ -376,6 +511,11 @@ class Session:
     effort: str | None = None
     append_prompt: str = ""
     claude_session_id: str | None = None
+    thread_id: str | None = None  # codex: app-server thread id, used to resume
+    turn_id: str | None = None  # codex: the running turn, target of turn/steer and turn/interrupt
+    turn_text: str = ""  # codex: latest assistant message of the running turn
+    turn_steps: int = 0  # codex: tool items in the running turn
+    tokens: int = 0  # codex: total tokens used by the thread
     state: str = "starting"  # starting|working|idle|stopped|failed
     created: float = field(default_factory=time.time)
     last_activity: float = field(default_factory=time.time)
@@ -390,6 +530,7 @@ class Session:
     inflight: int = 0  # messages written to stdin that the CLI hasn't echoed back (--replay-user-messages)
     closing: bool = False  # a _close_proc is in progress: treat the proc as dead
     proc: subprocess.Popen | None = None
+    rpc: cx.CodexRpc | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     cond: threading.Condition = field(init=False)
 
@@ -407,6 +548,7 @@ class Session:
             "id": self.id, "backend": self.backend, "model": self.model, "cwd": self.cwd,
             "title": self.title, "requester": self.requester, "bare": self.bare,
             "effort": self.effort, "claude_session_id": self.claude_session_id,
+            "thread_id": self.thread_id, "tokens": self.tokens,
             "state": self.state, "created": self.created, "last_activity": self.last_activity,
             "turns": self.turns, "total_cost_usd": round(self.total_cost_usd, 4),
             "error": self.error, "last_seq": self.seq, "pending": self.pending,
@@ -453,6 +595,7 @@ class Manager:
                             bare=m.get("bare", False), effort=m.get("effort"),
                             append_prompt=m.get("append_prompt", ""))
                 s.claude_session_id = m.get("claude_session_id")
+                s.thread_id, s.tokens = m.get("thread_id"), m.get("tokens", 0)
                 s.state = m["state"] if m["state"] in ("failed",) else "stopped"
                 s.created, s.last_activity = m["created"], m["last_activity"]
                 s.turns, s.last_result = m.get("turns", 0), m.get("last_result", "")
@@ -484,19 +627,29 @@ class Manager:
     def _env(self, s: Session) -> dict[str, str]:
         if s.backend == "claude":
             return clean_env()
+        if s.backend == "codex":
+            return codex_env()
         return provider_env(s.backend, s.model)  # ValueError surfaces as a failed spawn
 
-    def _spawn(self, s: Session) -> None:
-        sys_note = (
+    @staticmethod
+    def _sys_note(s: Session) -> str:
+        note = (
             f"You are running headless under ccbridge (session {s.id}), driven by {s.requester or 'another agent'}. "
-            "No human is at the keyboard and AskUserQuestion is unavailable. If you need a decision, state the "
-            "question clearly at the end of your reply and stop; the requester can answer with a follow-up message. "
-            "Messages may arrive mid-task: treat them as steering from the requester and adapt. "
-            "Finish every turn with a concise report of what you did, what changed (file paths), "
+            "No human is at the keyboard and nobody can answer interactive questions. If you need a decision, "
+            "state the question clearly at the end of your reply and stop; the requester can answer with a "
+            "follow-up message. Messages may arrive mid-task: treat them as steering from the requester and "
+            "adapt. Finish every turn with a concise report of what you did, what changed (file paths), "
             "and anything unverified."
         )
         if s.append_prompt:
-            sys_note += "\n\n" + s.append_prompt
+            note += "\n\n" + s.append_prompt
+        return note
+
+    def _spawn(self, s: Session) -> None:
+        if s.backend == "codex":
+            self._spawn_codex(s)
+            return
+        sys_note = self._sys_note(s)
         cmd = [resolve_claude_exe(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--replay-user-messages", "--permission-mode", "bypassPermissions",
                "--disallowedTools", "AskUserQuestion", "--append-system-prompt", sys_note]
@@ -525,6 +678,162 @@ class Manager:
         threading.Thread(target=self._read_stderr, args=(s, s.proc), daemon=True).start()
         s.add_event("system", "process started" + (" (resumed)" if s.claude_session_id else ""))
 
+    # ── codex (app-server JSON-RPC) ──
+    def _spawn_codex(self, s: Session) -> None:
+        """Start `codex app-server`, then start or resume the session's thread. Called with
+        s.lock held (or before the session is visible): replies are routed by the stdout reader
+        without the lock, everything else goes through a dispatcher thread that takes it."""
+        c = codex_cfg()
+        os.makedirs(s.cwd, exist_ok=True)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(resolve_codex_cmd() + ["app-server"], cwd=s.cwd, env=self._env(s),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=flags)
+        rpc = cx.CodexRpc(proc)
+        s.proc, s.rpc = proc, rpc
+        s.pending, s.inflight, s.closing = 0, 0, False
+        s.turn_id, s.turn_text, s.turn_steps = None, "", 0
+        inbox: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_stdout, args=(s, proc, inbox), daemon=True).start()
+        threading.Thread(target=self._dispatch_codex, args=(s, proc, inbox), daemon=True).start()
+        threading.Thread(target=self._read_stderr, args=(s, proc), daemon=True).start()
+        try:
+            rpc.handshake(timeout=60)
+            params: dict[str, Any] = {
+                "cwd": s.cwd, "approvalPolicy": c.get("approval_policy") or "never",
+                "sandbox": c.get("sandbox") or "danger-full-access",
+                "developerInstructions": self._sys_note(s), "serviceName": "ccbridge"}
+            if s.model and s.model != "default":
+                params["model"] = s.model
+            if s.thread_id:
+                res = rpc.request("thread/resume", {**params, "threadId": s.thread_id, "excludeTurns": True},
+                                  timeout=120)
+            else:
+                res = rpc.request("thread/start", params, timeout=120)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+        th = res.get("thread") or {}
+        resumed = bool(s.thread_id)
+        s.thread_id = th.get("id") or s.thread_id
+        s.add_event("system", f"process started{' (resumed)' if resumed else ''}: model={res.get('model')} "
+                              f"effort={s.effort or res.get('reasoningEffort')} thread={s.thread_id}")
+        s.save_meta()
+
+    def _send_codex(self, s: Session, text: str) -> None:
+        """Steer the running turn, or start a new one. Callers hold s.lock."""
+        if s.rpc is None:
+            raise RuntimeError("codex session has no app-server")
+        inp = [{"type": "text", "text": text, "text_elements": []}]
+        if s.turn_id:
+            try:
+                s.rpc.request("turn/steer", {"threadId": s.thread_id, "expectedTurnId": s.turn_id,
+                                             "input": inp}, timeout=30)
+                s.state = "working"
+                s.cond.notify_all()
+                return
+            except cx.CodexRpcError as e:
+                # the turn ended between our check and the steer: run the message as a new turn
+                s.add_event("system", f"steer not accepted ({_short(str(e), 160)}); starting a new turn")
+        params: dict[str, Any] = {"threadId": s.thread_id, "input": inp}
+        if s.effort:
+            params["effort"] = s.effort
+        res = s.rpc.request("turn/start", params, timeout=60)
+        s.turn_id = (res.get("turn") or {}).get("id")
+        s.turn_text, s.turn_steps = "", 0
+        s.pending = 1
+        s.state = "working"
+        s.cond.notify_all()
+
+    def _dispatch_codex(self, s: Session, p: subprocess.Popen, inbox: queue.Queue) -> None:
+        while True:
+            o = inbox.get()
+            if o is None:
+                return
+            try:
+                self._handle_codex(s, p, o)
+            except Exception as e:  # one odd message must not stop the session's event flow
+                s.add_event("system", f"ccbridge: could not handle {o.get('method')}: {e!r}")
+
+    def _handle_codex(self, s: Session, p: subprocess.Popen, o: dict) -> None:
+        m = o.get("method") or ""
+        pr = o.get("params") or {}
+        if "id" in o:  # a request from the app-server (approvals, user input)
+            res, err = cx.answer_server_request(m)
+            rpc = s.rpc
+            if rpc is not None and s.proc is p:
+                rpc.respond(o["id"], res, err)
+            s.add_event("system", f"answered {m}: {_short(res if err is None else err, 120)}")
+            return
+        if m == "item/started":
+            for kind, text, extra in cx.item_started(pr.get("item") or {}):
+                s.add_event(kind, text, **extra)
+                if kind == "tool":
+                    with s.lock:
+                        s.turn_steps += 1
+        elif m == "item/completed":
+            item = pr.get("item") or {}
+            for kind, text, extra in cx.item_completed(item):
+                s.add_event(kind, text, **extra)
+                if kind == "tool" and item.get("type") == "fileChange":
+                    with s.lock:
+                        s.turn_steps += 1
+            if item.get("type") == "agentMessage" and str(item.get("text") or "").strip():
+                with s.lock:
+                    if pr.get("turnId") in (None, s.turn_id):
+                        s.turn_text = str(item["text"])
+        elif m == "turn/started":
+            with s.lock:
+                tid = (pr.get("turn") or {}).get("id")
+                if tid and not s.turn_id:
+                    s.turn_id = tid
+                    s.state = "working"
+        elif m == "turn/completed":
+            self._codex_turn_done(s, pr.get("turn") or {})
+        elif m == "thread/tokenUsage/updated":
+            total = ((pr.get("tokenUsage") or {}).get("total") or {})
+            with s.lock:
+                s.tokens = int(total.get("totalTokens") or s.tokens)
+        elif m == "account/rateLimits/updated":
+            note_codex_rate_limits(pr)
+        elif m == "model/rerouted":
+            s.add_event("system", f"FALLBACK: {pr.get('fromModel')} rerouted to {pr.get('toModel')} "
+                                  f"({_short(pr.get('reason'), 80)})")
+        elif m == "error":
+            err = pr.get("error") or {}
+            s.add_event("system", f"error: {_short(err.get('message') or err, 300)}"
+                                  + (" (retrying)" if pr.get("willRetry") else ""))
+        elif m in ("warning", "deprecationNotice"):
+            s.add_event("system", f"{m}: {_short(pr.get('message') or pr, 300)}")
+        elif m == "thread/started":
+            with s.lock:
+                s.thread_id = s.thread_id or (pr.get("thread") or {}).get("id")
+
+    def _codex_turn_done(self, s: Session, turn: dict) -> None:
+        status = turn.get("status")
+        err = (turn.get("error") or {}).get("message") if isinstance(turn.get("error"), dict) else None
+        with s.lock:
+            mine = turn.get("id") in (None, s.turn_id)
+            text = (s.turn_text if mine else "") or cx.last_agent_text(turn)
+            if status == "interrupted":
+                text = (text + "\n\n" if text else "") + "(interrupted)"
+            elif status == "failed":
+                text = (text + "\n\n" if text else "") + f"(turn failed: {err or 'unknown error'})"
+            s.turns += 1
+            s.last_result = text
+            s.last_result_error = status == "failed"
+            steps = s.turn_steps if mine else None
+            if mine:
+                s.turn_id, s.turn_text, s.turn_steps = None, "", 0
+                s.pending = 0
+                s.state = "idle"
+            s.add_event("result", text, error=s.last_result_error, num_turns=steps, status=status,
+                        duration_s=round((turn.get("durationMs") or 0) / 1000, 1))
+            s.save_meta()
+
     def _write(self, s: Session, obj: dict) -> None:
         """Callers must hold s.lock: the write and the pending/inflight bookkeeping are one step."""
         if not s.proc or not s.proc.stdin:
@@ -533,6 +842,10 @@ class Manager:
         s.proc.stdin.flush()
 
     def _send_user(self, s: Session, text: str) -> None:
+        if s.backend == "codex":
+            with s.lock:
+                self._send_codex(s, text)
+            return
         # hold the lock across write+count so a replay echo processed by the reader thread can
         # never decrement inflight for a message that has not been counted yet
         with s.lock:
@@ -571,14 +884,20 @@ class Manager:
         assert p.stderr
         try:
             for line in p.stderr:
+                if s.backend == "codex":
+                    line = cx.clean_stderr(line) or ""
                 line = line.strip()
                 if line and "unrecognized_model" not in line:
                     s.add_event("stderr", _short(line, 400))
         except Exception:  # the pipe may be closed from under us by _read_stdout's cleanup
             pass
 
-    def _read_stdout(self, s: Session, p: subprocess.Popen) -> None:
+    def _read_stdout(self, s: Session, p: subprocess.Popen, inbox: queue.Queue | None = None) -> None:
+        """Parse stdout lines. Claude Code events are handled inline; Codex replies go straight
+        to the waiting request and everything else to the dispatcher (inbox), because this
+        thread must never wait for s.lock while a request holding it waits for a reply."""
         assert p.stdout
+        rpc = s.rpc if inbox is not None else None
         raw = open(s.dir / "raw.jsonl", "a", encoding="utf-8")
         try:
             for line in p.stdout:
@@ -590,12 +909,21 @@ class Manager:
                 try:
                     o = json.loads(line)
                 except json.JSONDecodeError:
-                    s.add_event("stdout", _short(line, 300))
+                    if inbox is None:
+                        s.add_event("stdout", _short(line, 300))
+                    continue
+                if inbox is not None:
+                    if not (rpc and rpc.feed(o)):
+                        inbox.put(o)
                     continue
                 self._handle(s, o)
         finally:
             raw.close()
             rc = p.wait()
+            if inbox is not None:
+                if rpc:
+                    rpc.close()
+                inbox.put(None)
             for f in (p.stdout, p.stderr):  # nothing else owns these handles once the pipes hit EOF
                 try:
                     f.close()
@@ -604,6 +932,8 @@ class Manager:
             with s.lock:
                 if s.proc is p:
                     s.proc = None
+                    s.rpc = None
+                    s.turn_id = None
                     s.closing = False
                     if s.state == "working":
                         s.state = "failed"
@@ -692,14 +1022,19 @@ class Manager:
         reload_cfg()  # pick up provider edits without a daemon restart
         backend = resolve_backend(backend)
         note = ""
-        prov = None if backend == "claude" else provider_cfg(backend)
-        if prov is not None:
-            ok, note = provider_guard(backend)
+        prov = provider_cfg(backend) if is_provider(backend) else None
+        if backend != "claude":
+            ok, note = backend_guard(backend)
             if not ok and not force:
                 raise PermissionError(note)
         self._check_concurrency(backend)
         if not model:
-            model = str(prov.get("default_model") or "") if prov is not None else "default"
+            if prov is not None:
+                model = str(prov.get("default_model") or "")
+            elif backend == "codex":
+                model = str(codex_cfg().get("default_model") or "") or "default"
+            else:
+                model = "default"
         if bare is None:
             # provider sessions are lean by default: no hooks/plugins/user MCPs/CLAUDE.md
             bare = bool(prov.get("bare", True)) if prov is not None else False
@@ -735,8 +1070,8 @@ class Manager:
         s = self.get(sid)
         with s.lock:
             alive = s.proc is not None and not s.closing and s.proc.poll() is None
-        if not alive and s.backend != "claude" and is_provider(s.backend):
-            ok, note = provider_guard(s.backend)  # network call: never under s.lock
+        if not alive and s.backend != "claude":
+            ok, note = backend_guard(s.backend)  # network call: never under s.lock
             if not ok:
                 raise PermissionError(note)
         with s.lock:  # alive-check + respawn + write are one step: no concurrent double spawn
@@ -757,6 +1092,17 @@ class Manager:
 
     def interrupt(self, sid: str) -> Session:
         s = self.get(sid)
+        if s.backend == "codex":
+            with s.lock:
+                live = s.proc is not None and not s.closing and s.proc.poll() is None
+                rpc, turn = s.rpc, s.turn_id
+            if live and rpc and turn:
+                try:
+                    rpc.request("turn/interrupt", {"threadId": s.thread_id, "turnId": turn}, timeout=20)
+                    s.add_event("system", "interrupt requested")
+                except cx.CodexRpcError as e:
+                    s.add_event("system", f"interrupt failed: {_short(str(e), 200)}")
+            return s
         with s.lock:
             if s.proc and not s.closing and s.proc.poll() is None:
                 self._write(s, {"type": "control_request", "request_id": secrets.token_hex(4),

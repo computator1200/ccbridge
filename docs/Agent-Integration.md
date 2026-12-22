@@ -1,6 +1,6 @@
 # Agent integration
 
-ccbridge is built for an external agent or harness that needs to use Claude Code: an MCP client, an agent framework, an orchestrator or a plain script. This page covers connecting a client, writing briefs, and the polling loop.
+ccbridge is built for an external agent or harness that needs to use Claude Code or Codex: an MCP client, an agent framework, an orchestrator or a plain script. This page covers connecting a client, writing briefs, and the polling loop.
 
 ## Why it is asynchronous
 
@@ -9,7 +9,7 @@ A coding task can run for minutes and may need course corrections. A single bloc
 - `cc_start` returns after `wait_seconds` (default 90, hard cap 240) whether or not the task is done.
 - If it is not done, `cc_wait` polls for progress; each call is bounded and safe to repeat.
 - `cc_send` injects a steer into the running turn or starts a follow-up in the same conversation.
-- The session survives client disconnects, HTTP timeouts and daemon-side idle closes (the process resumes with `--resume`).
+- The session survives client disconnects, HTTP timeouts and daemon-side idle closes (the process resumes with `--resume`, or `thread/resume` on codex).
 
 This replaces a blocking request/response design, such as an A2A adapter with one call per job, that timed out on long work.
 
@@ -64,7 +64,7 @@ The session has none of the calling agent's conversation context, and `AskUserQu
 - **Where**: pass `cwd` explicitly. Do not assume the daemon's default directory is the right repository.
 - **Definition of done**: what the final report must contain, for example "list every file you changed and the test command you ran".
 - **Constraints**: what not to touch, coding style, commands that must pass.
-- **Questions**: tell it to end the turn with a clear question if a decision is required. It cannot ask interactively.
+- **Questions**: tell it to end the turn with a clear question if a decision is required. It cannot ask interactively; on codex, a question addressed to the user is answered with an empty reply.
 - **Scope**: one task or one coherent change per session. Long multi-topic sessions get slower and harder to steer.
 
 A useful brief:
@@ -118,17 +118,21 @@ Use `cc_interrupt` when the current turn is clearly wrong and you want to redire
 | Situation | Backend |
 |---|---|
 | Real changes on the host, debugging, anything where quality matters | `claude` |
+| The same work with GPT models on a ChatGPT plan or OpenAI API key | `codex` |
 | Work you want routed to a configured compatible endpoint | a provider name from `config.json` |
-| Provider usage guard returns `BLOCKED:` | `claude`, or the same provider with `force` if the overspend is acceptable |
+| Provider or Codex usage guard returns `BLOCKED:` | another backend, or the same one with `force` if the overspend is acceptable |
 
-Concurrency is capped per backend (`max_concurrent`, default 3 for `claude` and 3 for any provider). When the cap is reached, start returns an error (`429` over REST); wait for a session to finish or `cc_stop` one you no longer need.
+Concurrency is capped per backend (`max_concurrent`, default 3 for `claude`, 3 for `codex` and 3 for any provider). When the cap is reached, start returns an error (`429` over REST); wait for a session to finish or `cc_stop` one you no longer need.
+
+A `codex` session uses the Codex CLI login on the host, so the account the daemon runs as must be logged in to Codex. The model comes from `codex.default_model`, else the Codex `config.toml` selection; `effort` is passed per turn (`low`, `medium`, `high`, `xhigh`). Steering and follow-ups work the same way as on `claude`: a message that arrives while the session is working becomes `turn/steer`. See [Configuration](Configuration.md#codex).
 
 ## Handling failures
 
 - `state=failed` in the digest or snapshot: read `error`, then `cc_result` and the recent events for the last stderr or `api_error` entry. A follow-up `cc_send` respawns the session and resumes the conversation.
 - Unknown session or ambiguous prefix/title: the tool returns an error. Use the full id from `cc_list`.
-- `401`: wrong or missing token. `403`: provider usage guard. `429`: concurrency cap. `500` from `/api/*`: the daemon has no token configured.
+- `401`: wrong or missing token. `403`: provider or Codex usage guard. `429`: concurrency cap. `500` from `/api/*`: the daemon has no token configured.
+- A codex turn that ends `failed` appends `(turn failed: <error>)` to the reply and marks the result as an error; the reason also arrives as an `error` system event.
 
 ## Security
 
-The daemon runs sessions with `--permission-mode bypassPermissions`. Everyone who can reach `/mcp/` or `/api/*` with the token can run commands as the daemon's user. Bind to localhost or a private network, restrict the port at the firewall, and give the token only to the agents that need it. See [Running as a service](Running-as-a-Service.md).
+The daemon runs Claude Code sessions with `--permission-mode bypassPermissions` and codex sessions with `approval_policy` `never` and the `danger-full-access` sandbox. Everyone who can reach `/mcp/` or `/api/*` with the token can run commands as the daemon's user. Bind to localhost or a private network, restrict the port at the firewall, and give the token only to the agents that need it. See [Running as a service](Running-as-a-Service.md).

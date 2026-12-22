@@ -6,6 +6,62 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html); while the
 project is 0.x, minor releases may change behaviour.
 
+## [0.2.0] - 2026-12-22
+
+A `codex` backend joins the `claude` backend and named providers. A session can drive
+the local Codex CLI (ChatGPT plan or OpenAI API key, GPT models) with the same steering,
+follow-ups, interrupts, idle reaping, usage guard and model switching.
+
+### Added
+
+**Codex backend**
+
+- `backend="codex"` / `ccb run -b codex` starts `codex app-server` and speaks JSON-RPC
+  over stdio: `thread/start`, `thread/resume`, `turn/start`, `turn/steer` and
+  `turn/interrupt`. `openai` is accepted as an alias for the backend name.
+- Steering: a message sent while a turn runs goes out as `turn/steer` and is folded into
+  that turn, with no second turn. If the turn already ended, the message starts a new
+  turn. A message sent while idle starts a follow-up turn in the same thread.
+- Interrupt sends `turn/interrupt`; the finished turn carries status `interrupted` and
+  the reply ends with `(interrupted)`.
+- Idle closes and process exits resume with `thread/resume`, so a codex session outlives
+  its process.
+- app-server notifications map to the existing events: command executions as `shell:`
+  tools with their output, MCP and dynamic tool calls, web searches, subagent calls,
+  `apply_patch` file changes, assistant messages, context compaction, token usage,
+  errors and warnings. A model that Codex reroutes logs a `FALLBACK` event.
+- Requests from the app-server are answered without a human: approvals are accepted, a
+  user-input question gets an empty answer, an MCP elicitation is declined.
+- `codex` config block: `exe`, `command` (an argv list for wrappers and tests), `home`
+  (`CODEX_HOME` for sessions), `default_model`, `sandbox` (default `danger-full-access`),
+  `approval_policy` (default `never`), `usage_weekly_max_pct` (90) and
+  `usage_session_max_pct` (95).
+- `max_concurrent` gains `"codex": 3`.
+- Usage guard: `account/rateLimits/read` reports `session` (the short window, 5 h on
+  ChatGPT plans) and `weekly` (the long window). New or resumed sessions are refused at
+  the configured caps or when the plan reports a limit reached; `force` overrides. Live
+  sessions refresh the cached numbers from `account/rateLimits/updated`.
+- Models: `codex.default_model` (empty means the model in the user's Codex `config.toml`),
+  `ccb models --provider codex` via `model/list`, and `ccb model set NAME --provider codex`
+  / `ccb model probe NAME --provider codex`. There is no fallback list for codex.
+- `effort` is passed per turn as the reasoning effort (for example `low`, `medium`,
+  `high`, `xhigh`).
+
+### Changed
+
+- `cc_start` and `/api/start` accept `backend="codex"`. `cc_usage` and `/api/usage` report
+  codex usage; `/api/usage` without a provider now includes a `codex` key.
+- `/api/models`, `/api/probe` and `/api/model` accept `provider=codex`.
+- `ccb usage`, `ccb models` and `ccb model` accept `--provider codex`.
+- Provider entries named `claude` or `codex` are ignored, because those names are the
+  built-in backends.
+- New `CCB_REQUESTER` environment variable for the `ccb` CLI: names the caller in the
+  session's system prompt (default `an agent using the ccb CLI`).
+- 101 pytest tests (up from 79); the docs cover the codex backend, its configuration and
+  its failures.
+
+[0.2.0]: https://github.com/computator1200/ccbridge/releases/tag/v0.2.0
+
 ## [0.1.0] - 2026-12-12
 
 First public release: a daemon that lets an external agent or harness use Claude Code.

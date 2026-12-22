@@ -10,16 +10,17 @@
   ccb result ID                         final reply of the last finished turn
   ccb interrupt ID | ccb stop ID
   ccb list
-  ccb usage [--provider NAME]           usage caps as the guard sees them
-  ccb models [--provider NAME]          list every model the provider offers
+  ccb usage [--provider NAME]           usage caps as the guard sees them (NAME may be codex)
+  ccb models [--provider NAME]          list every model the provider (or codex) offers
   ccb model [show|set|probe] [NAME] [--provider NAME] [--fallbacks a,b] [--no-probe]
-                                        show or switch a provider's default model (probed first)
+                                        show or switch a provider's (or codex's) default model
 
-A backend is 'claude' (the local Claude Code login) or the name of a provider configured
-under "providers" in config.json. -b defaults to cli_default_backend (CCB_BACKEND overrides it);
---provider defaults to cli_default_backend when that is a provider, else the only configured
-provider. The default model lives in config.json; switches apply immediately, no restart.
--m NAME overrides it per session.
+A backend is 'claude' (the local Claude Code login), 'codex' (the local Codex CLI login, GPT
+models) or the name of a provider configured under "providers" in config.json. -b defaults
+to cli_default_backend (CCB_BACKEND overrides it); --provider defaults to cli_default_backend
+when that is a provider, else the only configured provider. The default model lives in
+config.json; switches apply immediately, no restart. -m NAME overrides it per session.
+CCB_REQUESTER names the caller in the session's system prompt.
 """
 from __future__ import annotations
 
@@ -109,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     def startflags(p):
         p.add_argument("prompt")
         p.add_argument("-b", "--backend", default=default_backend(),
-                       help="'claude' or a configured provider name (default: cli_default_backend)")
+                       help="'claude', 'codex' or a configured provider name (default: cli_default_backend)")
         p.add_argument("-C", "--cwd", default=os.getcwd())
         p.add_argument("-m", "--model", default="")
         p.add_argument("--title", default="")
@@ -117,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--full", action="store_true",
                        help="provider backends: load user settings/hooks/MCPs/CLAUDE.md (not --bare)")
         p.add_argument("--system", default="", help="extra text appended to the system prompt")
-        p.add_argument("--force", action="store_true", help="bypass the provider usage cap")
+        p.add_argument("--force", action="store_true", help="bypass the provider/codex usage cap")
 
     r = sub.add_parser("run")
     startflags(r)
@@ -173,7 +174,7 @@ def main() -> int:
     if a.cmd in ("run", "start"):
         body = {"prompt": read_prompt(a.prompt), "backend": a.backend, "cwd": a.cwd, "model": a.model,
                 "title": a.title, "effort": a.effort, "append_prompt": a.system, "force": a.force,
-                "requester": "Claude Code (Opus) via ccb"}
+                "requester": os.environ.get("CCB_REQUESTER") or "an agent using the ccb CLI"}
         if a.full:
             body["bare"] = False
         info = call("POST", "/api/start", body)
@@ -233,7 +234,7 @@ def main() -> int:
         return 0
     if a.cmd == "usage":
         qs = urllib.parse.urlencode({"provider": provider_arg(a.provider)})
-        print(json.dumps(call("GET", f"/api/usage?{qs}"), indent=1))
+        print(json.dumps(call("GET", f"/api/usage?{qs}", timeout=60), indent=1))
         return 0
     return 2
 

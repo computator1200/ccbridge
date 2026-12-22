@@ -18,7 +18,7 @@ There are eight tools. All of them return plain text: the main tools return a *d
 | `cc_result` | Full final reply of the last finished turn | `session` |
 | `cc_list` | List recent sessions, newest first | `limit=15` |
 | `cc_stop` | Stop the process, keep the conversation | `session` |
-| `cc_usage` | Provider usage as the guard sees it | `provider=""` |
+| `cc_usage` | Provider and Codex usage as the guard sees it | `provider=""` |
 
 Every `wait_seconds` is clamped to 0-240 seconds. A timeout only ends the wait; the turn keeps running in the daemon, so call again.
 
@@ -39,13 +39,13 @@ cc_start(prompt, backend="claude", cwd="", model="", title="", wait_seconds=90, 
 ```
 
 - `prompt` (required): the task. Write it self-contained; the session has none of your conversation context.
-- `backend`: `claude` (the host's Claude Code login, the default) or the name of a provider configured in `config.json`.
+- `backend`: `claude` (the host's Claude Code login, the default), `codex` (the host's Codex CLI login, GPT models; `openai` is accepted as an alias) or the name of a provider configured in `config.json`.
 - `cwd`: working directory on the host. Empty uses `default_cwd` from `config.json`.
-- `model`: model override for this session. Empty uses `default` for the `claude` backend and the provider's `default_model` for a provider.
+- `model`: model override for this session. Empty uses `default` for the `claude` backend, the provider's `default_model` for a provider, and `codex.default_model` (else the Codex default) for codex.
 - `title`: label used by `cc_list` and by title matching. Empty uses the first line of the prompt, clipped to 80 characters.
 - `wait_seconds`: how long to wait for the first turn to finish (default 90).
-- `effort`: passed through to the CLI as `--effort` when set.
-- `force`: bypass the provider usage guard for this session.
+- `effort`: reasoning effort. On `claude` it is passed to the CLI as `--effort`; on codex it is sent with the turn (Codex accepts, for example, `low`, `medium`, `high`, `xhigh`).
+- `force`: bypass the provider or Codex usage guard for this session.
 
 Returns one digest. If the usage guard produced a note (allowed or blocked-with-force), the digest is prefixed by `[<note>]` on its own line. If the guard blocks the session and `force` is false, the call fails with the guard message.
 
@@ -71,10 +71,10 @@ cc_send(session, message, wait_seconds=60, since=-1)
 
 Behaviour depends on the session state at the moment of the call:
 
-- `working`: the message is a **steer**. The CLI injects it at the next tool boundary; it is folded into the running turn and produces no separate result event. If the turn happens to finish before the message is read, it becomes a queued follow-up turn instead. The digest marks the message `(steer)` because the session was working when it was written.
-- `idle`: the message starts a follow-up turn in the same conversation.
-- `stopped` or `failed` with no live process: the session is respawned with `--resume` and the message starts a new turn.
-- If the session is a provider session that needs a respawn, the usage guard runs again. A blocking guard makes the send fail; `cc_send` has no `force` parameter, so wait for the cap or use the `claude` backend.
+- `working`: the message is a **steer**. On `claude` the CLI injects it at the next tool boundary; on codex the daemon sends `turn/steer`. Either way it is folded into the running turn and produces no separate result event. If the turn happens to finish first, the message starts a new turn instead. The digest marks the message `(steer)` because the session was working when it was written.
+- `idle`: the message starts a follow-up turn in the same conversation (same Codex thread on `codex`).
+- `stopped` or `failed` with no live process: the session is respawned (`--resume` for Claude Code, `thread/resume` for Codex) and the message starts a new turn.
+- If the session is a provider or codex session that needs a respawn, the usage guard runs again. A blocking guard makes the send fail; `cc_send` has no `force` parameter, so wait for the cap or use another backend.
 
 `since=-1` (the default) shows the events from the message you just sent onward. Pass an earlier `next_since` to include the events between that point and now, for example to see what the model did before the steer was picked up. The tool waits up to `wait_seconds` for the current turn to finish.
 
@@ -84,7 +84,7 @@ Behaviour depends on the session state at the moment of the call:
 cc_interrupt(session)
 ```
 
-Sends the interrupt control request (the same effect as pressing Esc) and waits up to 20 seconds for the session to go idle. Returns the digest without the final-reply section. The process and conversation stay alive; use `cc_send` to redirect the work or start something else.
+Sends the interrupt control request (the same effect as pressing Esc) and waits up to 20 seconds for the session to go idle. Returns the digest without the final-reply section. The process and conversation stay alive; use `cc_send` to redirect the work or start something else. On a codex session the interrupt is `turn/interrupt`, and the finished turn carries status `interrupted` (the final reply gains a trailing `(interrupted)`).
 
 ## cc_result
 
@@ -130,7 +130,7 @@ Interrupts a working turn, then closes the process. The conversation is kept and
 cc_usage(provider="")
 ```
 
-Forces a fresh read of the usage pages. With no argument, every provider that has a `usage_url` is reported, together with each provider's default model. With `provider="acme"`, only that provider is reported. Example, one provider per block:
+Forces a fresh read of the usage pages. With no argument, Codex and every provider that has a `usage_url` are reported, together with each default model. With `provider="acme"`, only that provider is reported; `provider="codex"` reports only the Codex plan usage. Example, one provider per block:
 
 ```
 ALLOWED: acme weekly 34.0% / session 12.5% (snapshot 0.4h old)
@@ -139,6 +139,16 @@ raw={'ok': True, 'weekly': 34.0, 'session': 12.5, ...}
 ```
 
 `BLOCKED:` replaces `ALLOWED:` when a cap is reached. When a provider has no `usage_url` the first line says the guard is disabled for it. Details in [Providers](Providers.md#usage-guard).
+
+For codex the numbers come from the plan's own rate limits, read over app-server. `session` is the short window (5 h on ChatGPT plans) and `weekly` the long one:
+
+```
+ALLOWED: codex weekly 41.0% / 5h 3.0% (pro plan)
+  raw={'provider': 'codex', 'ok': True, 'session': 3.0, 'weekly': 41.0, 'plan': 'pro', ...}
+  codex default model: (Codex config default)
+```
+
+New or resumed codex sessions are refused at `usage_weekly_max_pct` (default 90), at `usage_session_max_pct` (default 95), or when the plan reports a limit reached; `force` on `cc_start` overrides. When the rate limits cannot be read the guard allows the session and says so.
 
 ## Digest format
 

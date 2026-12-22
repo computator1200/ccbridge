@@ -53,6 +53,7 @@ manager: Manager {
   style.stroke-width: 2
 }
 session_claude: Session (claude) { class: node }
+session_codex: Session (codex) { class: node }
 session_provider: Session (provider) { class: node }
 
 mcp_client -> app: MCP { class: conn }
@@ -63,4 +64,5 @@ app -> rest_handlers: /api/* { class: conn }
 fastmcp -> manager { class: conn }
 rest_handlers -> manager { class: conn }
 manager -> session_claude: spawns { class: conn }
+manager -> session_codex: spawns { class: conn }
 manager -> session_provider: spawns { class: conn }

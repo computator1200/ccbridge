@@ -47,14 +47,18 @@ daemon: ccbridge daemon {
   style.stroke-width: 2
 }
 session: Claude Code session { class: node }
+session_codex: Codex session { class: node }
 anthropic: Anthropic API { class: node }
 compat: compatible endpoint { class: node }
+openai: OpenAI API { class: node }
 
 mcp -> daemon: MCP /mcp/ { class: conn }
 cli -> daemon: REST /api/* { class: conn }
 daemon -> session: stream-json { class: conn }
+daemon -> session_codex: JSON-RPC (app-server) { class: conn }
 session -> anthropic: Claude login { class: conn }
 session -> compat: provider (optional) {
   class: conn
   style.stroke-dash: 3
 }
+session_codex -> openai: Codex login { class: conn }

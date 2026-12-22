@@ -94,7 +94,9 @@ def test_default_cfg_is_generic():
     assert core.DEFAULT_CFG["max_events_kept"] == 4000
     assert core.DEFAULT_CFG["providers"] == {}
     assert core.DEFAULT_CFG["cli_default_backend"] == "claude"
-    assert core.DEFAULT_CFG["max_concurrent"] == {"claude": 3, "*": 3}
+    assert core.DEFAULT_CFG["max_concurrent"] == {"claude": 3, "codex": 3, "*": 3}
+    assert core.DEFAULT_CFG["codex"]["approval_policy"] == "never"
+    assert core.DEFAULT_CFG["codex"]["default_model"] == ""
 
 
 def test_resolve_claude_exe_prefers_configured(monkeypatch):
@@ -1038,3 +1040,256 @@ def test_api_wait_clips_timeout_to_max_wait(monkeypatch):
 
     assert r.status_code == 200
     assert calls == {"sid": "abc", "since": 5, "timeout": server.MAX_WAIT, "until": "event"}
+
+
+# ─────────────────── codex backend (against a fake app-server) ───────────────────
+
+FAKE_CODEX = Path(__file__).parent / "fake_codex_app_server.py"
+
+
+@pytest.fixture
+def codex(monkeypatch, tmp_path):
+    """Point the codex backend at the fake app-server; guard allowed unless a test says otherwise."""
+    import sys
+
+    monkeypatch.setitem(core.CFG, "codex", {"command": [sys.executable, str(FAKE_CODEX)],
+                                            "home": str(tmp_path / "codexhome")})
+    monkeypatch.setitem(core.CFG, "default_cwd", str(tmp_path / "work"))
+    monkeypatch.setitem(core.CFG, "max_concurrent", {"claude": 3, "codex": 3, "*": 3})
+    monkeypatch.setattr(core, "codex_guard", lambda: (True, "codex ok"))
+    return core.CFG["codex"]
+
+
+def _wait_idle(mgr, sid, timeout=15):
+    snap = mgr.wait(sid, 0, timeout, "idle")
+    assert snap["state"] == "idle", snap
+    return snap
+
+
+def _wait_for(pred, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_resolve_backend_codex(acme):
+    assert core.resolve_backend("codex") == "codex"
+    assert core.resolve_backend("openai") == "codex"
+
+
+def test_provider_named_after_builtin_is_ignored(monkeypatch):
+    monkeypatch.setitem(core.CFG, "providers", {"codex": {"base_url": "x"}, "acme": dict(ACME)})
+    assert core.provider_names() == ["acme"]
+    assert core.resolve_backend("codex") == "codex"
+
+
+def test_codex_env_sets_codex_home(monkeypatch, tmp_path):
+    monkeypatch.setitem(core.CFG, "codex", {"home": str(tmp_path / "h")})
+    assert core.codex_env({"PATH": "x"})["CODEX_HOME"] == str(tmp_path / "h")
+    monkeypatch.setitem(core.CFG, "codex", {})
+    assert core.codex_env({"CODEX_HOME": "/elsewhere"})["CODEX_HOME"] == "/elsewhere"
+    assert core.codex_env({})["CODEX_HOME"] == str(Path.home() / ".codex")
+
+
+def test_resolve_codex_cmd(monkeypatch):
+    monkeypatch.setitem(core.CFG, "codex", {"exe": "/opt/codex"})
+    assert core.resolve_codex_cmd() == ["/opt/codex"]
+    monkeypatch.setitem(core.CFG, "codex", {"command": ["py", "fake.py"], "exe": "/opt/codex"})
+    assert core.resolve_codex_cmd() == ["py", "fake.py"]
+    monkeypatch.setitem(core.CFG, "codex", {})
+    monkeypatch.setattr(core.shutil, "which", lambda name: None)
+    assert core.resolve_codex_cmd() == ["codex"]
+
+
+def test_codex_session_runs_a_turn(mgr, data_dir, codex):
+    s, note = mgr.start("hi there", backend="codex")
+    assert note == "codex ok"
+    snap = _wait_idle(mgr, s.id)
+    assert snap["last_result"] == "done: hi there"
+    assert s.thread_id == "th-1" and s.model == "default" and s.tokens == 1234
+    kinds = [(e["kind"], e["text"]) for e in snap["events"]]
+    assert ("tool", "shell: echo hello") in kinds
+    assert ("tool_result", "hello") in kinds
+    assert ("text", "working on it") in kinds
+    res = [e for e in snap["events"] if e["kind"] == "result"][-1]
+    assert res["num_turns"] == 1 and res["status"] == "completed" and res["duration_s"] == 1.5
+    assert "CODEX_HOME" not in snap["events"][0]["text"]
+    mgr.stop(s.id)
+
+
+def test_codex_model_and_effort_passed(mgr, data_dir, codex):
+    s, _ = mgr.start("x", backend="codex", model="gpt-a", effort="low")
+    _wait_idle(mgr, s.id)
+    started = [e["text"] for e in s.events if e["text"].startswith("process started")]
+    assert "model=gpt-a" in started[0]
+    mgr.stop(s.id)
+
+
+def test_codex_default_model_from_config(mgr, data_dir, codex):
+    codex["default_model"] = "gpt-b"
+    s, _ = mgr.start("x", backend="codex")
+    assert s.model == "gpt-b"
+    _wait_idle(mgr, s.id)
+    mgr.stop(s.id)
+
+
+def test_codex_steer_folds_into_running_turn(mgr, data_dir, codex):
+    s, _ = mgr.start("WAITSTEER task", backend="codex")
+    assert _wait_for(lambda: s.turn_id is not None)
+    mgr.send(s.id, "also this")
+    snap = _wait_idle(mgr, s.id)
+    assert snap["last_result"] == "done: WAITSTEER task + also this"
+    assert s.turns == 1  # the steer did not start a second turn
+    assert any(e["kind"] == "user" and e.get("steer") for e in snap["events"])
+    mgr.stop(s.id)
+
+
+def test_codex_follow_up_after_idle_starts_new_turn(mgr, data_dir, codex):
+    s, _ = mgr.start("one", backend="codex")
+    _wait_idle(mgr, s.id)
+    mgr.send(s.id, "two")
+    assert _wait_for(lambda: s.turns == 2)
+    snap = _wait_idle(mgr, s.id)
+    assert snap["last_result"] == "done: two"
+    mgr.stop(s.id)
+
+
+def test_codex_interrupt(mgr, data_dir, codex):
+    s, _ = mgr.start("SLOW job", backend="codex")
+    assert _wait_for(lambda: s.turn_id is not None)
+    mgr.interrupt(s.id)
+    snap = _wait_idle(mgr, s.id)
+    res = [e for e in snap["events"] if e["kind"] == "result"][-1]
+    assert res["status"] == "interrupted"
+    assert any(e["text"] == "interrupt requested" for e in snap["events"])
+    mgr.stop(s.id)
+
+
+def test_codex_failed_turn_is_an_error_result(mgr, data_dir, codex):
+    s, _ = mgr.start("FAIL now", backend="codex")
+    snap = _wait_idle(mgr, s.id)
+    assert snap["last_result_error"] is True
+    assert "boom" in snap["last_result"]
+    mgr.stop(s.id)
+
+
+def test_codex_approval_request_is_answered(mgr, data_dir, codex):
+    s, _ = mgr.start("APPROVE it", backend="codex")
+    snap = _wait_idle(mgr, s.id)
+    assert '"decision": "accept"' in snap["last_result"]
+    mgr.stop(s.id)
+
+
+def test_codex_resume_after_process_closed(mgr, data_dir, codex):
+    s, _ = mgr.start("first", backend="codex")
+    _wait_idle(mgr, s.id)
+    mgr.stop(s.id)
+    assert _wait_for(lambda: s.proc is None)
+    mgr.send(s.id, "second")
+    assert _wait_for(lambda: s.turns == 2)
+    snap = _wait_idle(mgr, s.id)
+    assert snap["last_result"] == "resumed done: second"
+    assert any("process started (resumed)" in e["text"] for e in snap["events"])
+    mgr.stop(s.id)
+
+
+def test_codex_start_blocked_by_guard_unless_force(mgr, data_dir, codex, monkeypatch):
+    monkeypatch.setattr(core, "codex_guard", lambda: (False, "BLOCKED: codex over cap"))
+    with pytest.raises(PermissionError):
+        mgr.start("x", backend="codex")
+    s, note = mgr.start("x", backend="codex", force=True)
+    assert note.startswith("BLOCKED")
+    _wait_idle(mgr, s.id)
+    mgr.stop(s.id)
+
+
+def test_codex_usage_and_guard_via_app_server(codex, monkeypatch):
+    monkeypatch.undo()  # restore the real codex_guard, keep nothing else from the fixture
+    import sys
+
+    monkeypatch.setattr(core, "reload_cfg", lambda: core.CFG)
+    monkeypatch.setitem(core.CFG, "codex", {"command": [sys.executable, str(FAKE_CODEX)],
+                                            "usage_weekly_max_pct": 50, "usage_session_max_pct": 95})
+    monkeypatch.setenv("FAKE_CODEX_WEEKLY", "20")
+    u = core.codex_usage(force=True)
+    assert u["ok"] and u["weekly"] == 20.0 and u["session"] == 5.0 and u["plan"] == "plus"
+    assert core.codex_guard()[0] is True
+    monkeypatch.setenv("FAKE_CODEX_WEEKLY", "60")
+    core.codex_usage(force=True)
+    ok, note = core.codex_guard()
+    assert not ok and "weekly cap 50.0%" in note
+
+
+def test_codex_guard_blocks_when_limit_reached(monkeypatch):
+    monkeypatch.setattr(core, "codex_usage", lambda force=False: {
+        "ok": True, "weekly": 10.0, "session": 100.0, "reached": "primary"})
+    ok, note = core.codex_guard()
+    assert not ok and "limit reached" in note
+
+
+def test_codex_guard_unknown_usage_allowed(monkeypatch):
+    monkeypatch.setattr(core, "codex_usage", lambda force=False: {"ok": False, "error": "offline"})
+    ok, note = core.codex_guard()
+    assert ok and "offline" in note
+
+
+def test_codex_models_lists_ids(codex):
+    assert core.codex_models() == ["gpt-a", "gpt-b"]
+
+
+def test_parse_rate_limits():
+    from ccbridge import codex as cx
+
+    v = cx.parse_rate_limits({"rateLimits": {
+        "primary": {"usedPercent": 3, "windowDurationMins": 300, "resetsAt": 0},
+        "secondary": {"usedPercent": 41, "windowDurationMins": 10080},
+        "rateLimitReachedType": None, "planType": "pro"}})
+    assert v["ok"] and v["session"] == 3.0 and v["weekly"] == 41.0 and v["plan"] == "pro"
+    assert "reached" not in v
+    assert cx.parse_rate_limits({})["ok"] is False
+
+
+def test_codex_item_mapping():
+    from ccbridge import codex as cx
+
+    ps = '"C:\\\\WINDOWS\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command \'ping -n 1 x\''
+    assert cx.item_started({"type": "commandExecution", "command": ps}) == [("tool", "shell: ping -n 1 x", {})]
+    assert cx.item_completed({"type": "commandExecution", "exitCode": 2, "aggregatedOutput": "no"}) == [
+        ("tool_result", "no", {"error": True})]
+    edits = cx.item_completed({"type": "fileChange", "status": "completed", "changes": [
+        {"path": "a.py", "kind": {"type": "update"}}, {"path": "b.py", "kind": {"type": "add"}}]})
+    assert edits == [("tool", "apply_patch: update a.py, add b.py", {"error": False})]
+    assert cx.item_completed({"type": "agentMessage", "text": "  "}) == []
+    assert cx.item_completed({"type": "reasoning"}) == []
+    assert cx.last_agent_text({"items": [{"type": "agentMessage", "text": "a"},
+                                         {"type": "commandExecution"}]}) == "a"
+
+
+def test_codex_clean_stderr():
+    from ccbridge import codex as cx
+
+    assert cx.clean_stderr("\x1b[2m2026\x1b[0m \x1b[31mERROR\x1b[0m codex_core: bad") == "2026 ERROR codex_core: bad"
+    assert cx.clean_stderr("2026 ERROR rmcp::transport::worker: closed") is None
+    assert cx.clean_stderr("2026 INFO fine") is None
+
+
+def test_codex_rpc_fails_pending_requests_on_close():
+    from ccbridge import codex as cx
+
+    class P:
+        stdin = io.StringIO()
+
+    rpc = cx.CodexRpc(P())  # type: ignore[arg-type]
+    errs = []
+    t = threading.Thread(target=lambda: errs.append(pytest.raises(cx.CodexRpcError, rpc.request, "x",
+                                                                  None, 5)))
+    t.start()
+    assert _wait_for(lambda: rpc._pending)
+    rpc.close()
+    t.join(5)
+    assert errs and "exited" in str(errs[0].value)
+    with pytest.raises(cx.CodexRpcError):
+        rpc.request("y")

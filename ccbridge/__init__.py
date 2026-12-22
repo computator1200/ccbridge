@@ -1,3 +1,3 @@
-"""ccbridge: long-lived, steerable Claude Code sessions over MCP and a small REST API."""
+"""ccbridge: long-lived, steerable Claude Code and Codex sessions over MCP and a small REST API."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
