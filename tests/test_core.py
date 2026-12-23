@@ -1293,3 +1293,108 @@ def test_codex_rpc_fails_pending_requests_on_close():
     assert errs and "exited" in str(errs[0].value)
     with pytest.raises(cx.CodexRpcError):
         rpc.request("y")
+
+
+# ─────────── concurrency slots and failed first turns ───────────
+
+def test_parallel_starts_cannot_exceed_the_cap(mgr, data_dir, codex, monkeypatch):
+    monkeypatch.setitem(core.CFG, "max_concurrent", {"codex": 1})
+    results = []
+
+    def go():
+        try:
+            results.append(mgr.start("SLOW job", backend="codex")[0])
+        except core.CapacityError as e:
+            results.append(e)
+    ts = [threading.Thread(target=go) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    ok = [r for r in results if isinstance(r, core.Session)]
+    assert len(ok) == 1 and len(results) == 4
+    mgr.stop(ok[0].id)
+
+
+def test_follow_up_to_an_idle_session_needs_a_slot_but_steering_does_not(mgr, data_dir, codex, monkeypatch):
+    monkeypatch.setitem(core.CFG, "max_concurrent", {"codex": 1})
+    a, _ = mgr.start("first", backend="codex")
+    _wait_idle(mgr, a.id)
+    b, _ = mgr.start("WAITSTEER", backend="codex")
+    with pytest.raises(core.CapacityError):
+        mgr.send(a.id, "follow-up")
+    mgr.send(b.id, "steer")
+    _wait_idle(mgr, b.id)
+    mgr.send(a.id, "follow-up")
+    _wait_idle(mgr, a.id)
+    for s in (a, b):
+        mgr.stop(s.id)
+
+
+def test_failed_first_turn_leaves_no_process(mgr, data_dir, codex, monkeypatch):
+    def boom(self, s, text):
+        raise core.cx.CodexRpcError("turn/start: no")
+    monkeypatch.setattr(core.Manager, "_send_codex", boom)
+    with pytest.raises(core.cx.CodexRpcError):
+        mgr.start("x", backend="codex")
+    s = list(mgr.sessions.values())[0]
+    assert s.state == "failed" and not s.admitted
+    _wait_for(lambda: s.proc is None or s.proc.poll() is not None)
+
+
+def test_steer_that_arrives_after_the_turn_ended_needs_a_slot(mgr, data_dir, codex, monkeypatch):
+    """send() sees a working session; before it takes the lock to write, the turn ends and another
+    session takes the slot. The message is then a new turn and must not get past the cap."""
+    monkeypatch.setitem(core.CFG, "max_concurrent", {"codex": 1})
+    a, _ = mgr.start("WAITSTEER", backend="codex")
+    lock, other = a.lock, []
+
+    class Window:
+        """a.lock, except that the race happens just before the sender takes it for the second time."""
+        entered = 0
+
+        def __enter__(self):
+            if threading.current_thread() is me:
+                self.entered += 1
+                if self.entered == 2:
+                    a.lock = lock
+                    mgr.send(a.id, "finish")
+                    _wait_idle(mgr, a.id)
+                    other.append(mgr.start("WAITSTEER", backend="codex")[0])
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            lock.__exit__(*exc)
+    me = threading.current_thread()
+    a.lock = Window()
+    with pytest.raises(core.CapacityError):
+        mgr.send(a.id, "late steer")
+    assert a.state == "idle" and other[0].state == "working"
+    for s in (a, other[0]):
+        mgr.stop(s.id)
+
+
+def test_failed_save_after_the_prompt_is_out_keeps_the_session(mgr, data_dir, codex, monkeypatch):
+    real = core.Session.save_meta
+    broken = threading.Event()
+    me = threading.current_thread()
+
+    def save(self):
+        if broken.is_set() and threading.current_thread() is me:
+            raise OSError("disk full")
+        real(self)
+    monkeypatch.setattr(core.Session, "save_meta", save)
+    sent = core.Manager._send_user
+
+    def send_user(self, s, text):
+        sent(self, s, text)
+        broken.set()
+    monkeypatch.setattr(core.Manager, "_send_user", send_user)
+    s, _ = mgr.start("one", backend="codex")
+    _wait_idle(mgr, s.id)
+    broken.clear()
+    mgr.send(s.id, "two")
+    _wait_idle(mgr, s.id)
+    assert s.turns == 2 and s.state == "idle"
+    broken.clear()
+    mgr.stop(s.id)

@@ -142,6 +142,8 @@ Example:
 
 Full detail on provider behaviour is in [Providers](Providers.md).
 
+The `room` block is described in [Rooms](Rooms.md#limits).
+
 ## What reloads without a restart
 
 - `config.json` is re-read on every `start`, whenever the usage guard runs (which includes a respawn of a provider or codex session), and by the model and usage endpoints. Model switches, fallback lists, provider entries, the `codex` block, usage caps, concurrency, the idle TTL and `default_cwd` therefore apply to new work without restarting.

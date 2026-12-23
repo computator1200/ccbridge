@@ -41,6 +41,7 @@ A `codex` session is one `codex app-server` process, driven over stdio JSON-RPC 
 | Concurrency caps | Per-backend limit on simultaneously working sessions (`max_concurrent`). |
 | Providers (optional) | Point the Claude Code harness at any Anthropic-compatible endpoint; see [Providers](#providers-optional). |
 | Codex backend | `-b codex` / `backend="codex"` drives the Codex CLI (`codex app-server`) with the host's Codex login and GPT models; see [Codex backend](#codex-backend). |
+| Rooms | `ccb room run` puts several models in a group chat on one task: independent openings, then discussion, then one answer. The agent that opens the room can take a seat in it and bring in the others as support; see [Rooms](docs/Rooms.md). |
 | Model switching | `ccb model set` probes the model, saves to `config.json`, applies to the next session without a restart. |
 | Fallback models | `fallback_models` is passed as `--fallback-model`; a `FALLBACK` event is logged if another model served the turn. Codex has no fallback list and reroutes models itself. |
 | Usage guard | Refuse new sessions above weekly/session caps: per provider from a page you configure, and for Codex from the plan's own rate limits. |
@@ -248,7 +249,7 @@ Put `CCBRIDGE_TOKEN` in `C:\ccbridge\.env`. The bind address still defaults to `
 
 ## Status
 
-Early (0.2.0), working, tested locally: 101 pytest tests pass. Windows 11 is the tested platform; Linux and macOS should work but have not been exercised. Expect config and API changes before 1.0.
+Early (0.3.0), working, tested locally: 159 pytest tests pass. Windows 11 is the tested platform; Linux and macOS should work but have not been exercised. Expect config and API changes before 1.0.
 
 ## License
 

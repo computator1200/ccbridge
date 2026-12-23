@@ -38,8 +38,10 @@ from .core import (
     save_codex,
     save_provider,
 )
+from .rooms import RoomManager, render_room
 
 M = Manager()
+R = RoomManager(M)
 TOKEN = (ENV.get("CCBRIDGE_TOKEN") or os.environ.get("CCBRIDGE_TOKEN") or "").strip()
 MAX_WAIT = 240  # keep each MCP call under common client tool timeouts
 
@@ -57,7 +59,8 @@ mcp = FastMCP(
         "mid-task, while idle it asks a follow-up in the same conversation. backend='claude' uses the local "
         "Claude Code login; backend='codex' uses the local Codex CLI login (GPT models); any other backend "
         "names a provider configured in config.json, which runs the Claude Code harness against that "
-        "provider's endpoint."
+        "provider's endpoint. For a hard problem that deserves several models at once, cc_room_start opens a "
+        "group chat between them and returns one answer."
     ),
     stateless_http=True,
     json_response=True,
@@ -164,6 +167,64 @@ async def cc_usage(provider: str = "") -> str:
                 for n, p in provs.items()]
     lines.append("default models: " + ("; ".join(defaults) if defaults else "(no providers configured)"))
     return "\n".join(lines)
+
+
+@mcp.tool()
+async def cc_room_start(task: str, members: list[str] | None = None, cwd: str = "", title: str = "",
+                        max_turns: int = 0, lead: str = "", edit: bool = False, wait_seconds: float = 0,
+                        join: str = "", take: str = "") -> str:
+    """Open a room: a group chat in which agents on different models work on one task together. They
+    answer independently first, then discuss until nobody has anything to add. It spends turns on every
+    member's plan and takes minutes, so use it for hard or high-stakes problems, not routine work.
+
+    To get other models' help on your own task, take a seat: join='<your name>', and take='<your own view
+    so far>' (the others see it only after giving theirs). Then loop: cc_room_wait until it says YOUR TURN,
+    answer with cc_room_say (or PASS), and write the final answer yourself when the discussion is over.
+    Without join you only watch, and the lead writes the final answer.
+
+    members: specs `[name=]backend[:model][@effort]`; default from config.json. lead: member who writes the
+    answer (default: the first). max_turns: total turns for the whole room (0 = configured default).
+    edit: let members change files in cwd, one at a time, once the independent opening is over.
+    The task must be self-contained. Follow with cc_room_wait(room, since=next_since)."""
+    r, note = await anyio.to_thread.run_sync(lambda: R.start(
+        task, members=members, cwd=cwd or None, title=title, max_turns=max_turns or None, lead=lead, edit=edit,
+        requester="MCP client", join=join, take=take))
+    snap = await anyio.to_thread.run_sync(lambda: R.wait(r.id, 0, _clip(wait_seconds)))
+    return f"[{note}]\n{render_room(snap)}"
+
+
+@mcp.tool()
+async def cc_room_wait(room: str, since: int = 0, wait_seconds: float = 120, until: str = "done") -> str:
+    """Wait for a room to finish (until='done') or for the next message (until='event'), and return the
+    messages after `since`. Also returns as soon as it is your turn, if you joined. The message marked
+    'final answer' is the room's result."""
+    return render_room(await anyio.to_thread.run_sync(lambda: R.wait(room, since, _clip(wait_seconds), until)))
+
+
+@mcp.tool()
+async def cc_room_say(room: str, message: str, max_turns: int = 0) -> str:
+    """Post to a room, as yourself if you joined it (this is also how you take your turn; exactly PASS
+    if you have nothing to add), else as the requester. While it runs, members read it at the next
+    change of floor (write @name to have one member answer). A finished room
+    reopens for max_turns more turns (0 = enough for everyone to answer once and close)."""
+    r, seq = await anyio.to_thread.run_sync(lambda: R.say(room, message, max_turns or None))
+    # no cursor here: something may have arrived between the caller's last wait and this post
+    return (f"posted as #{seq}; room {r.id} state={r.state} turns={r.turns}/{r.max_turns}. Now call cc_room_wait "
+            "with the next_since of your LAST cc_room_wait (or 0), so that you miss nothing.")
+
+
+@mcp.tool()
+async def cc_room_stop(room: str) -> str:
+    """Stop a room and interrupt whoever is working. cc_room_say reopens it later."""
+    r = await anyio.to_thread.run_sync(lambda: R.stop(room))
+    return f"room {r.id} state={r.state}"
+
+
+@mcp.tool()
+async def cc_room_list(limit: int = 10) -> str:
+    """List recent rooms (newest first)."""
+    return "\n".join(f"{r['id']}  {r['state']:<8} turns={r['turns']}/{r['max_turns']}  {r['title']}"
+                     for r in R.list(limit)) or "(none)"
 
 
 # ───────── REST for the CLI ─────────
@@ -349,6 +410,49 @@ async def api_model(req: Request):
                          "fallbacks": [str(m) for m in (p.get("fallback_models") or [])]})
 
 
+async def api_room_post(req: Request):
+    """POST /api/room/start|say|stop"""
+    b = await _json(req)
+    op = req.path_params["op"]
+    try:
+        if op == "start":
+            r, note = await anyio.to_thread.run_sync(lambda: R.start(
+                b["task"], members=b.get("members") or None, cwd=b.get("cwd") or None, title=b.get("title", ""),
+                max_turns=b.get("max_turns") or None, lead=b.get("lead", ""), edit=bool(b.get("edit")),
+                requester=b.get("requester", ""), join=b.get("join", ""), take=b.get("take", "")))
+            return JSONResponse({**r.meta(), "note": note})
+        if op == "say":
+            r, seq = await anyio.to_thread.run_sync(
+                lambda: R.say(b["id"], b["message"], b.get("max_turns") or None, bool(b.get("host"))))
+            return JSONResponse({**r.meta(), "posted_seq": seq})
+        elif op == "stop":
+            r = await anyio.to_thread.run_sync(lambda: R.stop(b["id"]))
+        else:
+            return JSONResponse({"error": "unknown op"}, status_code=404)
+    except Exception as e:
+        return _err(e)
+    return JSONResponse(r.meta())
+
+
+async def api_room_wait(req: Request):
+    q = req.query_params
+    until = q.get("until", "done")
+    if until not in ("done", "event"):
+        return JSONResponse({"error": "until must be 'done' or 'event'"}, status_code=400)
+    try:
+        since, timeout = int(q.get("since", 0)), _clip(float(q.get("timeout", 60)))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "bad since/timeout"}, status_code=400)
+    try:
+        return JSONResponse(await anyio.to_thread.run_sync(lambda: R.wait(q["id"], since, timeout, until)))
+    except Exception as e:
+        return _err(e)
+
+
+async def api_room_list(req: Request):
+    return JSONResponse(R.list(int(req.query_params.get("limit", 20))))
+
+
 async def health(req: Request):
     return JSONResponse({"ok": True, "sessions": len(M.sessions)})
 
@@ -382,6 +486,9 @@ app = Starlette(
         Route("/api/models", api_models),
         Route("/api/probe", api_probe, methods=["POST"]),
         Route("/api/model", api_model, methods=["POST"]),
+        Route("/api/room/wait", api_room_wait),
+        Route("/api/room/list", api_room_list),
+        Route("/api/room/{op:str}", api_room_post, methods=["POST"]),
         Route("/api/{op:str}", api_simple, methods=["POST"]),
         Mount("/mcp", app=mcp.streamable_http_app()),
     ],

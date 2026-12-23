@@ -4,6 +4,7 @@
 - [[Architecture]]
 - [[MCP-Tools]]
 - [[CLI]]
+- [[Rooms]]
 - [[REST-API]]
 - [[Configuration]]
 - [[Providers]]

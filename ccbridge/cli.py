@@ -10,6 +10,12 @@
   ccb result ID                         final reply of the last finished turn
   ccb interrupt ID | ccb stop ID
   ccb list
+  ccb room run [-M SPEC,SPEC,...] [-C DIR] [-n TURNS] [--lead NAME] [--edit] [-t SECS] [--progress] TASK|-|@file
+           group chat: several models work on one task together and return one answer
+  ccb room start [same flags] TASK      open the room and return its id immediately
+           --join NAME [--take TEXT|@file]: take a seat yourself. You get the floor in turn (exit code 4
+           means it is your turn: answer with `ccb room say`) and write the final answer.
+  ccb room wait ID [-t SECS] [--progress] | say ID MESSAGE [-n TURNS] | show ID | stop ID | list
   ccb usage [--provider NAME]           usage caps as the guard sees them (NAME may be codex)
   ccb models [--provider NAME]          list every model the provider (or codex) offers
   ccb model [show|set|probe] [NAME] [--provider NAME] [--fallbacks a,b] [--no-probe]
@@ -35,6 +41,7 @@ import urllib.request
 from pathlib import Path
 
 from .core import ENV, default_backend, default_provider, render
+from .rooms import format_message, render_room
 
 BASE = os.environ.get("CCBRIDGE_URL", "http://127.0.0.1:9012")
 TOKEN = os.environ.get("CCBRIDGE_TOKEN") or ENV.get("CCBRIDGE_TOKEN", "")
@@ -142,6 +149,31 @@ def build_parser() -> argparse.ArgumentParser:
     for n in ("result", "interrupt", "stop"):
         sub.add_parser(n).add_argument("id")
     sub.add_parser("list")
+    room = sub.add_parser("room").add_subparsers(dest="room_cmd", required=True)
+    for n in ("run", "start"):
+        p = room.add_parser(n)
+        p.add_argument("task")
+        p.add_argument("-M", "--members", default="",
+                       help="comma-separated [name=]backend[:model][@effort] (default: room.members in config.json)")
+        p.add_argument("-C", "--cwd", default=os.getcwd())
+        p.add_argument("-n", "--max-turns", type=int, default=0, help="total turns for the whole room")
+        p.add_argument("--lead", default="", help="member who writes the final answer (default: the first)")
+        p.add_argument("--edit", action="store_true", help="members may change files, one at a time")
+        p.add_argument("--title", default="")
+        p.add_argument("--join", default="", metavar="NAME", help="take a seat in the room under this name")
+        p.add_argument("--take", default="", help="with --join: your own view, shown after the others gave theirs")
+    for n in ("wait", "show", "stop"):
+        room.add_parser(n).add_argument("id")
+    p = room.add_parser("say")
+    p.add_argument("id")
+    p.add_argument("message")
+    p.add_argument("-n", "--max-turns", type=int, default=0, help="extra turns when this reopens a finished room")
+    p.add_argument("--host", action="store_true", help="post as the requester although an agent has joined")
+    p.add_argument("-w", "--wait", action="store_true", help="then wait like `ccb room wait`")
+    room.add_parser("list")
+    for n in ("run", "wait", "say"):
+        room.choices[n].add_argument("-t", "--timeout", type=float, default=540)
+        room.choices[n].add_argument("--progress", action="store_true", help="print messages to stderr as they come")
     u = sub.add_parser("usage")
     u.add_argument("--provider", default="", help="provider to report (see default rules above)")
     ms = sub.add_parser("models")
@@ -168,8 +200,67 @@ def models_info(provider: str) -> dict:
     return call("GET", f"/api/models?{qs}", timeout=40)
 
 
+def room_wait(rid: str, total: float, progress: bool = False) -> int:
+    """Wait for a room and print its answer. Same exit codes as finish(), plus 4 when a joined
+    caller has the floor."""
+    deadline, since = time.time() + total, 0
+    while True:
+        chunk = max(1.0, min(deadline - time.time(), 50))
+        qs = urllib.parse.urlencode({"id": rid, "since": since, "timeout": chunk,
+                                     "until": "event" if progress else "done"})
+        snap = call("GET", f"/api/room/wait?{qs}", timeout=chunk + 30)
+        since = snap["next_since"]
+        if progress:
+            for x in snap["messages"]:
+                print(format_message(x) + "\n", file=sys.stderr, flush=True)
+        if snap["state"] != "running" or snap["waiting"]:
+            break
+        if time.time() >= deadline:
+            print(f"[ccb] room {rid} still talking ({snap['turns']}/{snap['max_turns']} turns); continue with: "
+                  f"ccb room wait {rid}  (or ccb room say {rid} '<message>')")
+            return 3
+    print(render_room(snap, brief=True))
+    if snap["state"] == "running":
+        return 4
+    return 0 if snap["state"] == "done" else 1
+
+
+def room_main(a: argparse.Namespace) -> int:
+    if a.room_cmd in ("run", "start"):
+        info = call("POST", "/api/room/start", {
+            "task": read_prompt(a.task), "members": [x for x in a.members.split(",") if x.strip()], "cwd": a.cwd,
+            "max_turns": a.max_turns, "lead": a.lead, "edit": a.edit, "title": a.title,
+            "join": a.join, "take": read_prompt(a.take),
+            "requester": os.environ.get("CCB_REQUESTER") or "an agent using the ccb CLI"}, timeout=120)
+        if info.get("note"):
+            print(f"[ccb] {info['note']}", file=sys.stderr)
+        if a.room_cmd == "start":
+            print(info["id"])
+            return 0
+        print(f"[ccb] room {info['id']}, live transcript: {info['transcript']}", file=sys.stderr, flush=True)
+        return room_wait(info["id"], a.timeout, a.progress)
+    if a.room_cmd == "wait":
+        return room_wait(a.id, a.timeout, a.progress)
+    if a.room_cmd == "show":
+        print(render_room(call("GET", "/api/room/wait?" + urllib.parse.urlencode({"id": a.id, "timeout": 0}))))
+        return 0
+    if a.room_cmd == "list":
+        for r in call("GET", "/api/room/list"):
+            print(f"{r['id']}  {r['state']:<8} turns={r['turns']}/{r['max_turns']:<4} "
+                  f"{'+'.join(m['name'] for m in r['members'])}  {r['title']}")
+        return 0
+    body = {"id": a.id}
+    if a.room_cmd == "say":
+        body.update(message=read_prompt(a.message), max_turns=a.max_turns, host=a.host)
+    r = call("POST", f"/api/room/{a.room_cmd}", body, timeout=120)
+    print(f"room {r['id']} {r['state']} turns={r['turns']}/{r['max_turns']}")
+    return room_wait(r["id"], a.timeout, a.progress) if a.room_cmd == "say" and a.wait else 0
+
+
 def main() -> int:
     a = build_parser().parse_args()
+    if a.cmd == "room":
+        return room_main(a)
 
     if a.cmd in ("run", "start"):
         body = {"prompt": read_prompt(a.prompt), "backend": a.backend, "cwd": a.cwd, "model": a.model,

@@ -7,7 +7,7 @@ URL:    http://<host>:9012/mcp/
 Header: Authorization: Bearer <CCBRIDGE_TOKEN>
 ```
 
-There are eight tools. All of them return plain text: the main tools return a *digest* of the session (format below).
+There are eight session tools, plus five `cc_room_*` tools described in [Rooms](Rooms.md). All of them return plain text: the main tools return a *digest* of the session (format below).
 
 | Tool | Purpose | Main parameters (defaults) |
 |---|---|---|

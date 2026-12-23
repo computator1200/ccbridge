@@ -23,7 +23,8 @@
   "codex.sandbox": "Sandbox for codex threads: 'read-only', 'workspace-write' or 'danger-full-access'.",
   "codex.approval_policy": "Approval policy for codex threads. 'never' keeps sessions unattended.",
   "codex.usage_weekly_max_pct": "Refuse new or resumed codex sessions at or above this weekly plan usage percentage.",
-  "codex.usage_session_max_pct": "Refuse new or resumed codex sessions at or above this short-window (5h) plan usage percentage."
+  "codex.usage_session_max_pct": "Refuse new or resumed codex sessions at or above this short-window (5h) plan usage percentage.",
+  "room": "Group chats between models (ccb room, cc_room_*). Keys and defaults: docs/Rooms.md."
  },
  "claude_exe": "",
  "default_cwd": "/home/you/ccbridge-work",
@@ -43,6 +44,18 @@
   "approval_policy": "never",
   "usage_weekly_max_pct": 90.0,
   "usage_session_max_pct": 95.0
+ },
+ "room": {
+  "members": [
+   "claude",
+   "codex"
+  ],
+  "max_turns": 12,
+  "max_turns_limit": 30,
+  "turn_timeout_s": 900,
+  "max_duration_s": 5400,
+  "caller_timeout_s": 1800,
+  "max_running": 1
  },
  "providers": {}
 }

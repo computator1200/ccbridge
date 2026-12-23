@@ -118,6 +118,10 @@ Print recent sessions, most recently active first:
 
 The word `live` appears only while the process is alive.
 
+## ccb room
+
+Group chat between several models: `ccb room run|start|wait|say|show|stop|list`. See [Rooms](Rooms.md).
+
 ## ccb usage
 
 ```bash

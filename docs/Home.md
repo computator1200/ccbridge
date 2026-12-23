@@ -2,7 +2,7 @@
 
 A small Python daemon that runs long-lived, steerable Claude Code and Codex sessions and lets an external agent or harness use them.
 
-**Status:** early (version 0.2.0), working, tested locally. 101 pytest tests. Windows 11 is the tested platform; Linux and macOS should work but have seen less use.
+**Status:** early (version 0.3.0), working, tested locally. 159 pytest tests. Windows 11 is the tested platform; Linux and macOS should work but have seen less use.
 
 ## What it does
 
@@ -96,14 +96,15 @@ Claude Code sessions run with `--permission-mode bypassPermissions`; codex sessi
 | [Architecture](Architecture.md) | Process model, stream-json duplex and Codex JSON-RPC, session states, steering, idle reaper, persistence |
 | [MCP tools](MCP-Tools.md) | Every `cc_*` tool, parameters and defaults, digest format, polling |
 | [CLI](CLI.md) | Every `ccb` subcommand, flag and exit code |
+| [Rooms](Rooms.md) | Group chats between several models: protocol, usage, limits |
 | [REST API](REST-API.md) | Every `/api/*` route, method, parameters, status codes |
 | [Configuration](Configuration.md) | `CCBRIDGE_HOME`, `.env`, every `config.json` key and default |
 | [Providers](Providers.md) | The `providers` schema, environment, `--bare`, models, fallbacks, usage guard |
 | [Agent integration](Agent-Integration.md) | Connecting an MCP client, example configs, briefs and polling loops |
 | [Running as a service](Running-as-a-Service.md) | systemd unit, NSSM on Windows, the known gotchas |
 | [Troubleshooting](Troubleshooting.md) | Symptom, cause and fix table |
-| [Changelog](CHANGELOG.md) | Release notes, currently 0.2.0 |
+| [Changelog](CHANGELOG.md) | Release notes, currently 0.3.0 |
 
 ## License and version
 
-MIT. Version 0.2.0. Source: <https://github.com/computator1200/ccbridge>.
+MIT. Version 0.3.0. Source: <https://github.com/computator1200/ccbridge>.

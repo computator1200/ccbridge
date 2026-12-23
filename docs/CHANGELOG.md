@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html); while the
 project is 0.x, minor releases may change behaviour.
 
+## [0.3.0] - 2026-12-23
+
+Rooms: several models in one conversation on one task.
+
+### Added
+
+- Rooms: a group chat between agent sessions on different backends that returns one answer.
+  `ccb room ...`, `cc_room_*` MCP tools, `/api/room/*` and a `room` config block. See
+  [Rooms](Rooms.md). The agent that opens a room can take a seat in it (`--join`, `join=`)
+  and bring in only the others.
+
+### Fixed
+
+- `max_concurrent` could be exceeded: parallel starts all passed the check before any
+  process was live, and follow-ups to idle sessions were not checked at all. A slot is now
+  taken in one step, and a follow-up that needs a new turn is refused with 429 when the
+  backend is full. Steering a running turn is never refused.
+- A session whose first message could not be sent left its process running, and the idle
+  reaper ignored it. The process is now closed.
+- The test suite uses a throwaway `CCBRIDGE_HOME`, so it no longer leaves fake sessions in
+  the live `data/` directory.
+
 ## [0.2.0] - 2026-12-22
 
 A `codex` backend joins the `claude` backend and named providers. A session can drive

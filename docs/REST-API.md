@@ -28,6 +28,7 @@ If the daemon somehow runs without a token configured, every authenticated route
 | `POST` | `/api/model` | Change a provider's default model and/or fallbacks; Codex default model. |
 | `POST` | `/api/interrupt` | Interrupt the current turn. |
 | `POST` | `/api/stop` | Stop the session process. |
+| | `/api/room/*` | Group chats, see [Rooms](Rooms.md). |
 | `*` | `/mcp` | MCP streamable HTTP endpoint (see [MCP tools](MCP-Tools.md)). |
 
 `/api/interrupt` and `/api/stop` are served by one handler; any other `/api/<op>` POST returns `404 {"error": "unknown op"}`.

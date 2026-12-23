@@ -499,6 +499,10 @@ def provider_guard(provider: str) -> tuple[bool, str]:
 # ───────────────────────── Sessions ─────────────────────────
 
 
+class CapacityError(RuntimeError):
+    """max_concurrent is reached for the backend; the caller may retry later."""
+
+
 @dataclass
 class Session:
     id: str
@@ -528,6 +532,8 @@ class Session:
     seq: int = 0
     pending: int = 0  # user messages written whose turn hasn't produced a result yet
     inflight: int = 0  # messages written to stdin that the CLI hasn't echoed back (--replay-user-messages)
+    owner: str = ""  # room that owns this session; only the owner may send to it
+    admitted: bool = False  # holds a concurrency slot while its process or turn is being started
     closing: bool = False  # a _close_proc is in progress: treat the proc as dead
     proc: subprocess.Popen | None = None
     rpc: cx.CodexRpc | None = None
@@ -552,7 +558,7 @@ class Session:
             "state": self.state, "created": self.created, "last_activity": self.last_activity,
             "turns": self.turns, "total_cost_usd": round(self.total_cost_usd, 4),
             "error": self.error, "last_seq": self.seq, "pending": self.pending,
-            "inflight": self.inflight,
+            "inflight": self.inflight, "owner": self.owner,
             "alive": bool(self.proc and self.proc.poll() is None),
         }
 
@@ -593,7 +599,7 @@ class Manager:
                 s = Session(id=m["id"], backend=m["backend"], model=m["model"], cwd=m["cwd"],
                             title=m.get("title", ""), requester=m.get("requester", ""),
                             bare=m.get("bare", False), effort=m.get("effort"),
-                            append_prompt=m.get("append_prompt", ""))
+                            append_prompt=m.get("append_prompt", ""), owner=m.get("owner", ""))
                 s.claude_session_id = m.get("claude_session_id")
                 s.thread_id, s.tokens = m.get("thread_id"), m.get("tokens", 0)
                 s.state = m["state"] if m["state"] in ("failed",) else "stopped"
@@ -1003,22 +1009,36 @@ class Manager:
                 s.save_meta()
 
     # ── public API ──
-    def _check_concurrency(self, backend: str) -> None:
+    def _check_concurrency(self, backend: str, skip: Session | None = None) -> None:
         # count live processes, not states: a session whose spawn failed stays 'starting'/'working'
-        # forever and must not eat a slot
+        # forever and must not eat a slot. Sessions being started right now count as admitted.
         with self.lock:
-            live = sum(1 for x in self.sessions.values()
-                       if x.backend == backend and x.state in ("starting", "working")
-                       and x.proc is not None and x.proc.poll() is None)
+            live = sum(1 for x in list(self.sessions.values())
+                       if x is not skip and x.backend == backend and (x.admitted or (
+                           x.state in ("starting", "working")
+                           and (p := x.proc) is not None and p.poll() is None)))
         caps = CFG.get("max_concurrent") or {}
         cap = caps.get(backend, caps.get("*", 3))
         if live >= cap:
-            raise RuntimeError(f"{live} {backend} sessions already working (cap {cap}); "
+            raise CapacityError(f"{live} {backend} sessions already working (cap {cap}); "
                                "wait for one or raise max_concurrent in config.json")
+
+    def _admit(self, s: Session) -> None:
+        """Check the cap and take the slot in one step. The caller clears s.admitted once the turn
+        is running (it then counts as a live working session) or has failed to start."""
+        with self.lock:
+            self._check_concurrency(s.backend, skip=s)
+            s.admitted = True
+
+    def _fail_start(self, s: Session, e: Exception) -> None:
+        """Starting a process or its first turn failed: record it and leave no process behind."""
+        s.state, s.error = "failed", str(e)
+        self._close_proc(s, "failed to start", force=True)
+        s.save_meta()
 
     def start(self, prompt: str, backend: str = "claude", cwd: str | None = None, model: str | None = None,
               title: str = "", requester: str = "", bare: bool | None = None, effort: str | None = None,
-              append_prompt: str = "", force: bool = False) -> tuple[Session, str]:
+              append_prompt: str = "", force: bool = False, owner: str = "") -> tuple[Session, str]:
         reload_cfg()  # pick up provider edits without a daemon restart
         backend = resolve_backend(backend)
         note = ""
@@ -1027,7 +1047,6 @@ class Manager:
             ok, note = backend_guard(backend)
             if not ok and not force:
                 raise PermissionError(note)
-        self._check_concurrency(backend)
         if not model:
             if prov is not None:
                 model = str(prov.get("default_model") or "")
@@ -1041,19 +1060,38 @@ class Manager:
         sid = secrets.token_hex(4)
         s = Session(id=sid, backend=backend, model=model, cwd=cwd or CFG["default_cwd"],
                     title=title or _short(prompt.splitlines()[0] if prompt else "", 80),
-                    requester=requester, bare=bare, effort=effort, append_prompt=append_prompt)
+                    requester=requester, bare=bare, effort=effort, append_prompt=append_prompt,
+                    owner=owner)
         with self.lock:
+            self._admit(s)
             self.sessions[sid] = s
-        s.add_event("user", prompt)
         try:
+            s.add_event("user", prompt)
             self._spawn(s)
+            self._send_user(s, prompt)
         except Exception as e:
-            s.state, s.error = "failed", str(e)
-            s.save_meta()
+            self._fail_start(s, e)
             raise
-        self._send_user(s, prompt)
-        s.save_meta()
+        finally:
+            s.admitted = False
+        self._save_running(s)
         return s, note
+
+    @staticmethod
+    def _save_running(s: Session) -> None:
+        """save_meta once a prompt is out: the turn is running, so a failed write must neither hide the
+        session from the caller nor look like a failed send. The end of the turn saves again."""
+        try:
+            s.save_meta()
+        except OSError as e:
+            print(f"ccbridge: could not save session {s.id}: {e!r}", flush=True)
+
+    def claim(self, sid: str, owner: str) -> None:
+        """Mark a session as owned by a room (rooms from before sessions had owners)."""
+        s = self.sessions.get(sid)
+        if s and not s.owner:
+            s.owner = owner
+            s.save_meta()
 
     def get(self, sid: str) -> Session:
         s = self.sessions.get(sid)
@@ -1066,28 +1104,39 @@ class Manager:
             raise KeyError(f"no session {sid!r}")
         return s
 
-    def send(self, sid: str, message: str) -> Session:
+    def send(self, sid: str, message: str, owner: str = "") -> Session:
         s = self.get(sid)
+        if s.owner and s.owner != owner:
+            raise PermissionError(f"session {s.id} belongs to room {s.owner}; post to the room instead "
+                                  f"(ccb room say {s.owner} ... / cc_room_say)")
         with s.lock:
             alive = s.proc is not None and not s.closing and s.proc.poll() is None
         if not alive and s.backend != "claude":
             ok, note = backend_guard(s.backend)  # network call: never under s.lock
             if not ok:
                 raise PermissionError(note)
-        with s.lock:  # alive-check + respawn + write are one step: no concurrent double spawn
-            alive = s.proc is not None and not s.closing and s.proc.poll() is None
-            was = s.state
-            if not alive:
-                s.state = "starting"
-                try:
+        spawned = False
+        try:
+            # alive-check + slot + respawn + write are one step: no concurrent double spawn, and the
+            # turn cannot end between deciding that this is a steer (needs no slot) and sending it.
+            # Lock order is s.lock, then self.lock; nothing takes them the other way round.
+            with s.lock:
+                alive = s.proc is not None and not s.closing and s.proc.poll() is None
+                was = s.state
+                if not (alive and was == "working"):
+                    self._admit(s)
+                if not alive:
+                    s.state, spawned = "starting", True
                     self._spawn(s)
-                except Exception as e:
-                    s.state, s.error = "failed", str(e)
-                    s.save_meta()
-                    raise
-            s.add_event("user", message, steer=(was == "working"))
-            self._send_user(s, message)
-            s.save_meta()
+                s.add_event("user", message, steer=(was == "working"))
+                self._send_user(s, message)
+                self._save_running(s)
+        except Exception as e:
+            if spawned:
+                self._fail_start(s, e)
+            raise
+        finally:
+            s.admitted = False
         return s
 
     def interrupt(self, sid: str) -> Session:
